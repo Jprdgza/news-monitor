@@ -13,6 +13,7 @@ import { runInHiddenPage } from './pageLoader';
 import { store } from './store';
 import { palette, pushTheme, registerThemeIpc, themedFor, themeOptions } from './theme';
 import { Watcher } from './watcher';
+import { appMenuTemplate } from './menu';
 import { availableUpdate, downloadUpdate, runInstaller, runningFromDiskImage, startUpdateChecks } from './update';
 import { ExternalOpenGate, GESTURE_INPUT_TYPES, identityPopupAllowed } from './securityCore';
 import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches } from './security';
@@ -108,6 +109,20 @@ app.on('will-quit', (e) => {
 
 app.whenReady().then(async () => {
   if (!gotLock) return;
+  // Our own menu, so the default one (Reload, Toggle Developer Tools) never ships (NM-25).
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      appMenuTemplate({
+        isPackaged: app.isPackaged,
+        appName: app.name,
+        about: showAbout,
+        openSettings: () => {
+          showWindow();
+          win?.webContents.send('open-settings');
+        },
+      })
+    )
+  );
   if (INSTALLER) return runInstaller();
   // The app's own windows use the default session and need no permissions at all (NM-14).
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
@@ -230,12 +245,13 @@ function createWindow(show: boolean) {
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 17 },
     backgroundColor: cfg.theme.enabled && cfg.theme.themeApp ? palette(cfg).bg : '#16171a',
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, devTools: !app.isPackaged },
   });
   lockDownAppContents(win);
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   syncTabs();
   win.on('resize', layoutViews);
+  win.on('blur', leaveHtmlFullScreen);
 
   win.on('close', (e) => {
     if (!quitting) {
@@ -333,7 +349,7 @@ function ensureView(id: string) {
   // nodeIntegrationInSubFrames only runs the session preloads (theme, cosmetic ad filters) in
   // iframes too; pages stay sandboxed with no Node access.
   const view = new WebContentsView({
-    webPreferences: { partition: partitionFor(id), contextIsolation: true, sandbox: true, spellcheck: false, nodeIntegrationInSubFrames: true },
+    webPreferences: { partition: partitionFor(id), contextIsolation: true, sandbox: true, spellcheck: false, nodeIntegrationInSubFrames: true, devTools: !app.isPackaged },
   });
   const cfg = getConfig();
   view.setBackgroundColor(themedFor(cfg, id) ? palette(cfg).bg : '#ffffff');
@@ -354,6 +370,11 @@ function ensureView(id: string) {
     clearTimeout(flushTimer);
     flushTimer = setTimeout(() => void flushCookies([wc.session]), 5000);
   });
+  // Full screen from the page (a video, say): a native strip names the real host, since the
+  // toolbar label is hidden and the page could draw anything (NM-23).
+  wc.on('enter-html-full-screen', () => showFullScreenNotice(wc));
+  wc.on('leave-html-full-screen', () => hideFullScreenNotice(wc));
+  wc.once('destroyed', () => hideFullScreenNotice(wc));
   wc.on('render-process-gone', () => {
     log.warn(`${source.short} tab crashed; it will reload when opened`);
     unloadView(id);
@@ -363,6 +384,79 @@ function ensureView(id: string) {
   tab.view = view;
   win.contentView.addChildView(view);
   layoutViews();
+}
+
+// ---------- full-screen notice (NM-23) ----------
+let fsNotice: BrowserWindow | null = null;
+let fsContents: Electron.WebContents | null = null;
+
+const escapeHtml = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+function showFullScreenNotice(wc: Electron.WebContents) {
+  if (!win) return;
+  let host = '';
+  try {
+    host = new URL(wc.getURL()).hostname;
+  } catch {
+    /* shown without a host */
+  }
+  hideFullScreenNotice(fsContents ?? wc);
+  fsContents = wc;
+  const width = 560;
+  const height = 44;
+  const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:13px -apple-system,system-ui,sans-serif;-webkit-user-select:none;cursor:default}
+body{display:flex;align-items:center;justify-content:center}
+div{background:rgba(28,28,30,.92);color:#fff;padding:7px 14px;border-radius:9px;box-shadow:0 2px 10px rgba(0,0,0,.35);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:530px}
+b{font-weight:600}</style><div><b>${escapeHtml(host || 'This page')}</b> is full screen · press Esc to exit</div>`;
+  const notice = new BrowserWindow({
+    width,
+    height,
+    show: false,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    type: 'panel',
+    webPreferences: { sandbox: true, contextIsolation: true, javascript: false, spellcheck: false, devTools: !app.isPackaged },
+  });
+  lockDownAppContents(notice);
+  notice.setAlwaysOnTop(true, 'screen-saver');
+  notice.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  notice.setIgnoreMouseEvents(true);
+  const area = screen.getDisplayMatching(win.getBounds()).bounds;
+  notice.setPosition(Math.round(area.x + (area.width - width) / 2), area.y + 10, false);
+  notice.once('ready-to-show', () => {
+    if (fsNotice === notice && !notice.isDestroyed()) notice.showInactive();
+  });
+  void notice.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(() => {});
+  fsNotice = notice;
+}
+
+function hideFullScreenNotice(wc: Electron.WebContents) {
+  if (fsContents !== wc) return;
+  fsContents = null;
+  if (fsNotice && !fsNotice.isDestroyed()) fsNotice.destroy();
+  fsNotice = null;
+}
+
+/** Leave page full screen when the user switches away, so a page can't sit full screen in the background (NM-23). */
+function leaveHtmlFullScreen() {
+  const wc = fsContents;
+  if (!wc || wc.isDestroyed()) return;
+  // An isolated world, so the page can't replace exitFullscreen(). Only the page's full screen ends;
+  // a window the user made full screen themself stays that way.
+  wc.executeJavaScriptInIsolatedWorld(1067, [{ code: 'document.fullscreenElement ? document.exitFullscreen().then(() => true) : false' }])
+    .catch(() => false)
+    .then((ok) => {
+      if (!ok && fsContents === wc && win?.isFullScreen()) win.setFullScreen(false);
+    });
 }
 
 function unloadView(id: string) {
@@ -647,10 +741,7 @@ function trayMenu() {
     { type: 'separator' },
     { label: 'Open config file', click: () => openConfigFile() },
     { label: 'Open log file', click: () => openLogFile() },
-    {
-      label: 'About',
-      click: () => dialog.showMessageBox({ message: 'News Monitor', detail: `Version ${app.getVersion()}\nData folder: ${app.getPath('userData')}` }),
-    },
+    { label: 'About', click: showAbout },
     { type: 'separator' },
     {
       label: 'Quit News Monitor',
@@ -660,6 +751,10 @@ function trayMenu() {
       },
     },
   ]);
+}
+
+function showAbout() {
+  void dialog.showMessageBox({ message: 'News Monitor', detail: `Version ${app.getVersion()}\nData folder: ${app.getPath('userData')}` });
 }
 
 let popoverHiddenAt = 0;
@@ -683,13 +778,18 @@ function togglePopover() {
       fullscreenable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
+      // A non-activating panel opens on top of whatever app is in front, full-screen apps
+      // included, instead of switching the Mac to the desktop Space the app last used.
+      type: 'panel',
       transparent: true,
       vibrancy: 'popover',
       visualEffectState: 'active',
       roundedCorners: true,
-      webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+      webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, devTools: !app.isPackaged },
     });
     lockDownAppContents(popover);
+    popover.setAlwaysOnTop(true, 'pop-up-menu');
+    popover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     popover.loadFile(path.join(__dirname, '..', 'renderer', 'popover.html'));
     popover.on('blur', () => popover?.hide());
     popover.on('hide', () => (popoverHiddenAt = Date.now()));

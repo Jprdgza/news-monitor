@@ -493,6 +493,7 @@ $('run-now').onclick = () => api.runCheck();
 $('st-update').onclick = () => api.downloadUpdate();
 $('bell').onclick = () => setMode(mode === 'alerts' ? 'day' : 'alerts');
 $('gear').onclick = () => setMode(mode === 'settings' ? 'day' : 'settings');
+api.onOpenSettings?.(() => setMode('settings'));
 $('dismiss-onboarding').onclick = () => api.dismissOnboarding();
 wireCards($('list'));
 document.addEventListener('keydown', (e) => {

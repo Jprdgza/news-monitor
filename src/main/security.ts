@@ -56,7 +56,7 @@ export const POPUP_OPTIONS = {
   height: 720,
   minimizable: false,
   autoHideMenuBar: true,
-  webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false },
+  webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app?.isPackaged },
 };
 
 /** Show the real host (and whether it's secure) in a sign-in popup's title, whatever the page sets. */

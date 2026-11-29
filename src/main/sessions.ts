@@ -10,14 +10,14 @@ import { ElectronBlocker } from '@ghostery/adblocker-electron';
 import { guardCosmeticRequest, NO_REMOTE_RESOURCES } from './adblockGuard';
 import { getConfig } from './config';
 import { log } from './log';
-import { downloadAllowed } from './securityCore';
-import { partitionFor } from './sources';
+import { assertPublicHost } from './netGuard';
+import { downloadAllowed, permissionAllowed } from './securityCore';
+import { findSource, partitionFor } from './sources';
 import { THEME_PRELOAD } from './theme';
 
 /** webContents ids of hidden check windows: these skip images, media and fonts. */
 export const lightweightContents = new Set<number>();
 
-const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
 const CACHE_MAX_AGE = 7 * 86_400_000;
 
 /** Did the user just click or press a key in this page? Set by main.ts; uses up the gesture (NM-19). */
@@ -72,11 +72,23 @@ function attach(ses: Session, id: string) {
 
   // Electron allows one listener per webRequest event, so one handler does both jobs.
   ses.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
-    if (details.webContentsId !== undefined && lightweightContents.has(details.webContentsId)) {
-      if (HEAVY_TYPES.has(details.resourceType) && !(images && details.resourceType.startsWith('image'))) return callback({ cancel: true });
+    const go = () => {
+      if (details.webContentsId !== undefined && lightweightContents.has(details.webContentsId)) {
+        if (HEAVY_TYPES.has(details.resourceType) && !(images && details.resourceType.startsWith('image'))) return callback({ cancel: true });
+      }
+      if (blockAds) return blocker!.onBeforeRequest(details, callback);
+      callback({});
+    };
+    // A custom source's pages (tab and hidden checks, redirects included) load only from hosts that
+    // resolve to public addresses, checked again on every top-level load (NM-22).
+    if (details.resourceType === 'mainFrame' && findSource(getConfig(), id)?.custom) {
+      assertPublicHost(details.url).then(go, (err) => {
+        log.info(`Blocked a page load for custom source ${id}: ${err instanceof Error ? err.message : 'not a public host'}`);
+        callback({ cancel: true });
+      });
+      return;
     }
-    if (blockAds) return blocker!.onBeforeRequest(details, callback);
-    callback({});
+    go();
   });
   if (blockAds) ses.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => blocker!.onHeadersReceived(d, cb));
   else ses.webRequest.onHeadersReceived(null);
@@ -96,9 +108,17 @@ export function prepareSession(id: string): Session {
   if (!prepared.has(id)) {
     ses.setUserAgent(cleanUserAgent(ses.getUserAgent()));
     ses.setSpellCheckerEnabled(false);
-    // News sites never need the camera, location or notification permission here.
-    ses.setPermissionRequestHandler((_wc, permission, cb) => cb(ALLOWED_PERMISSIONS.has(permission)));
-    ses.setPermissionCheckHandler((_wc, permission) => ALLOWED_PERMISSIONS.has(permission));
+    // News sites never need the camera, location or notification permission here. Full screen and
+    // clipboard writes only for the source's own top-level page, never an ad iframe (NM-23).
+    const source = () => findSource(getConfig(), id);
+    // Known video players embedded in the source's own pages may go full screen too.
+    const topUrl = (wc: WebContents | null) => (wc && !wc.isDestroyed() ? wc.getURL() : '');
+    ses.setPermissionRequestHandler((wc, permission, cb, details) =>
+      cb(permissionAllowed({ permission, isMainFrame: details.isMainFrame, requestingUrl: details.requestingUrl ?? '', topUrl: topUrl(wc), source: source() }))
+    );
+    ses.setPermissionCheckHandler((wc, permission, _origin, details) =>
+      permissionAllowed({ permission, isMainFrame: details.isMainFrame, requestingUrl: details.requestingUrl ?? '', topUrl: topUrl(wc), source: source() })
+    );
     // Downloads only from a visible tab, right after a click there (NM-19). Without this, Electron
     // shows a Save dialog for any download, even one an ad starts in a hidden check window.
     ses.on('will-download', (e, item, wc) => {

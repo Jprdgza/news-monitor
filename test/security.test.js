@@ -474,3 +474,202 @@ test('pre-push guard blocks the security review from the public repo only', () =
   }
   assert.equal(push('https://github.com/Jprdgza/news-monitor-private.git'), 0);
 });
+
+test('NM-23: only the source\'s own top-level page gets full screen or clipboard writes; iframes never do', () => {
+  const { permissionAllowed } = dist('securityCore.js');
+  const source = { hosts: ['nytimes.com', 'nyt.com'] };
+  for (const permission of ['fullscreen', 'clipboard-sanitized-write']) {
+    const ask = (isMainFrame, requestingUrl) => permissionAllowed({ permission, isMainFrame, requestingUrl, source });
+    assert.equal(ask(false, 'https://ads.doubleclick.net/frame'), false, `${permission}: ad iframe`);
+    assert.equal(ask(false, 'https://www.nytimes.com/embed'), false, `${permission}: own-host iframe`);
+    assert.equal(ask(true, 'https://www.nytimes.com/video'), true, `${permission}: own-host main frame`);
+    assert.equal(ask(true, 'https://evil.example/'), false, `${permission}: main frame on another host`);
+    assert.equal(ask(true, 'https://nytimes.com.evil.example/'), false, `${permission}: look-alike host`);
+    assert.equal(ask(true, 'http://www.nytimes.com/'), false, `${permission}: http`);
+  }
+  assert.equal(permissionAllowed({ permission: 'geolocation', isMainFrame: true, requestingUrl: 'https://www.nytimes.com/', source }), false);
+  // Known video players embedded in the source's own page may go full screen; never the clipboard,
+  // never on another site's page, never a look-alike host.
+  const embed = (requestingUrl, topUrl, permission = 'fullscreen') => permissionAllowed({ permission, isMainFrame: false, requestingUrl, topUrl, source });
+  assert.equal(embed('https://www.youtube.com/embed/abc', 'https://www.nytimes.com/2026/11/29/world/x.html'), true);
+  assert.equal(embed('https://www.youtube-nocookie.com/embed/abc', 'https://www.nytimes.com/x'), true);
+  assert.equal(embed('https://player.vimeo.com/video/1', 'https://www.nytimes.com/x'), true);
+  assert.equal(embed('https://www.youtube.com/embed/abc', 'https://www.nytimes.com/x', 'clipboard-sanitized-write'), false);
+  assert.equal(embed('https://www.youtube.com/embed/abc', 'https://evil.example/'), false);
+  assert.equal(embed('https://www.youtube.com/embed/abc', undefined), false);
+  assert.equal(embed('https://youtube.com.evil.example/embed', 'https://www.nytimes.com/x'), false);
+  assert.equal(embed('http://www.youtube.com/embed/abc', 'https://www.nytimes.com/x'), false);
+  assert.equal(embed('https://ads.doubleclick.net/frame', 'https://www.nytimes.com/x'), false);
+  assert.equal(permissionAllowed({ permission: 'fullscreen', isMainFrame: true, requestingUrl: 'https://www.nytimes.com/', source: undefined }), false);
+});
+
+test('NM-23: site sessions use the helper for requests and checks, and page full screen shows the real host', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  const sessions = read('sessions.ts');
+  assert.match(sessions, /setPermissionRequestHandler\([^]*?permissionAllowed\(/);
+  assert.match(sessions, /setPermissionCheckHandler\([^]*?permissionAllowed\(/);
+  assert.doesNotMatch(sessions, /ALLOWED_PERMISSIONS/);
+  const main = read('main.ts');
+  assert.match(main, /'enter-html-full-screen', \(\) => showFullScreenNotice\(wc\)\)/);
+  assert.match(main, /is full screen · press Esc to exit/);
+  assert.match(main, /win\.on\('blur', leaveHtmlFullScreen\)/);
+  const readme = require('node:fs').readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  assert.doesNotMatch(readme, /macOS asks for your Mac password/i);
+  assert.doesNotMatch(readme, /Enter it and click/i);
+  assert.match(readme, /password request shown inside a web page[^.]*is always fake/i);
+});
+
+test('NM-22: trailing-dot local names are refused as custom sources and feeds', () => {
+  const fs = require('node:fs');
+  const { sanitizeConfig, isPublicHttpUrl } = dist('configCore.js');
+  const defaults = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'default-config.json'), 'utf8'));
+  const c = sanitizeConfig(defaults, {
+    ...structuredClone(defaults),
+    sources: {
+      enabled: [],
+      custom: [
+        { id: 'loopdot', name: 'A', homeUrl: 'https://localhost./' },
+        { id: 'landot', name: 'B', homeUrl: 'https://router.lan./' },
+        { id: 'localdot', name: 'C', homeUrl: 'https://printer.local./' },
+        { id: 'xlocal', name: 'D', homeUrl: 'https://x.local./' },
+        { id: 'feeddot', name: 'E', homeUrl: 'https://news.example.com./', rssUrl: 'https://localhost./rss' },
+      ],
+    },
+  });
+  assert.deepEqual(c.sources.custom.map((s) => s.id), ['feeddot'], 'a public name with a trailing dot is still fine');
+  assert.equal(c.sources.custom[0].rssUrl, undefined, 'trailing-dot localhost feed dropped');
+  assert.equal(isPublicHttpUrl('https://example.com../'), false);
+});
+
+test('NM-22: assertPublicHost refuses wildcard-DNS names that resolve to the Mac or the LAN', async () => {
+  const { assertPublicHost } = dist('netGuard.js');
+  const to = (...ips) => async () => ips.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+  await assert.rejects(assertPublicHost('https://127.0.0.1.nip.io/', to('127.0.0.1')), /127\.0\.0\.1\.nip\.io: resolves to a private/);
+  await assert.rejects(assertPublicHost('https://192-168-1-1.sslip.io/', to('192.168.1.1')), /private/);
+  await assert.rejects(assertPublicHost('https://mixed.example/', to('93.184.215.14', '10.0.0.5')), /private/);
+  await assert.rejects(assertPublicHost('https://v6.example/', to('::ffff:192.168.0.1')), /private/);
+  await assert.rejects(assertPublicHost('https://ula.example/', to('fd00::1')), /private/);
+  await assert.rejects(assertPublicHost('http://news.example.com/', to('93.184.215.14')), /not https/);
+  await assert.rejects(assertPublicHost('https://localhost./', to('93.184.215.14')), /not a public host/);
+  await assert.rejects(assertPublicHost('https://gone.example/', async () => { throw new Error('ENOTFOUND'); }), /private or local/);
+  await assertPublicHost('https://news.example.com/', to('93.184.215.14', '2606:2800:21f:cb07:6820:80da:af6b:8b2c'));
+  // The error never carries the path or query.
+  await assert.rejects(assertPublicHost('https://127.0.0.1.nip.io/feed?token=secret', to('127.0.0.1')), (e) => !/token|secret|feed/.test(e.message));
+});
+
+test('NM-22: custom sources are DNS-checked before hidden checks and on every top-level page load', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  assert.match(read('watcher.ts'), /if \(source\.custom\) await assertPublicHost\(source\.homeUrl\)/);
+  assert.match(read('sessions.ts'), /resourceType === 'mainFrame' && findSource\(getConfig\(\), id\)\?\.custom\) \{\s*assertPublicHost\(details\.url\)/);
+});
+
+const redirectingFetch = (routes) => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    const to = routes[url];
+    return to ? new Response(null, { status: 302, headers: { location: to } }) : new Response('<rss/>', { status: 200 });
+  };
+  return { fetch, calls };
+};
+const publicDns = async () => [{ address: '93.184.215.14', family: 4 }];
+
+test('NM-24: feed redirects to loopback or the LAN are refused', async () => {
+  const { fetchFollowingSafely } = dist('netGuard.js');
+  for (const to of ['http://127.0.0.1/', 'https://192.168.1.1/', 'https://localhost./x']) {
+    const { fetch } = redirectingFetch({ 'https://feeds.example.com/rss': to });
+    await assert.rejects(fetchFollowingSafely('https://feeds.example.com/rss', { fetch, allowedHosts: ['example.com'], lookup: publicDns }), /refused|private|public/, to);
+  }
+  // On the feed's own site but resolving to the LAN (wildcard DNS): refused.
+  const { fetch } = redirectingFetch({ 'https://feeds.example.com/rss': 'https://lan.example.com/rss' });
+  await assert.rejects(
+    fetchFollowingSafely('https://feeds.example.com/rss', { fetch, allowedHosts: [], lookup: async () => [{ address: '10.0.0.7', family: 4 }] }),
+    /private/
+  );
+  // Another site: refused, even when public.
+  const other = redirectingFetch({ 'https://feeds.example.com/rss': 'https://evil.example.net/rss' });
+  await assert.rejects(fetchFollowingSafely('https://feeds.example.com/rss', { fetch: other.fetch, allowedHosts: ['example.com'], lookup: publicDns }), /another site/);
+});
+
+test('NM-24: a same-site redirect is followed without cookies, and a fourth hop is refused', async () => {
+  const { fetchFollowingSafely } = dist('netGuard.js');
+  const one = redirectingFetch({ 'https://feeds.example.com/rss': '/rss2' });
+  const res = await fetchFollowingSafely('https://feeds.example.com/rss', { fetch: one.fetch, allowedHosts: [], lookup: publicDns });
+  assert.equal(res.status, 200);
+  assert.deepEqual(one.calls.map((c) => c.url), ['https://feeds.example.com/rss', 'https://feeds.example.com/rss2']);
+  for (const c of one.calls) assert.deepEqual([c.init.redirect, c.init.credentials], ['manual', 'omit']);
+  const chain = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`https://feeds.example.com/${i}`, `https://feeds.example.com/${i + 1}`]));
+  const three = redirectingFetch(chain(3));
+  assert.equal((await fetchFollowingSafely('https://feeds.example.com/0', { fetch: three.fetch, allowedHosts: [], lookup: publicDns })).status, 200);
+  const four = redirectingFetch(chain(4));
+  await assert.rejects(fetchFollowingSafely('https://feeds.example.com/0', { fetch: four.fetch, allowedHosts: [], lookup: publicDns }), /too many redirects/);
+  assert.equal(four.calls.length, 4, 'the fourth redirect target is never requested');
+  const { siteOf } = dist('netGuard.js');
+  assert.equal(siteOf('feeds.bbc.co.uk'), 'bbc.co.uk');
+  assert.equal(siteOf('rss.nytimes.com'), 'nytimes.com');
+});
+
+test('NM-24: the RSS fallback fetches through the redirect checks, never ses.fetch with cookies', () => {
+  const rss = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'rss.ts'), 'utf8');
+  assert.doesNotMatch(rss, /ses\.fetch\(/);
+  assert.match(rss, /fetchFollowingSafely\(feed,/);
+  assert.match(rss, /useSessionCookies: false, credentials: 'omit', redirect: 'manual'/);
+});
+
+test('NM-25: the packaged app menu has no developer tools or reload, and every window turns dev tools off when packaged', () => {
+  const { appMenuTemplate } = dist('menu.js');
+  const roles = (items) => items.flatMap((i) => [i.role, ...(Array.isArray(i.submenu) ? roles(i.submenu) : [])]).filter(Boolean).map((r) => r.toLowerCase());
+  const make = (isPackaged) => appMenuTemplate({ isPackaged, appName: 'News Monitor', openSettings() {}, about() {} });
+  const packaged = make(true);
+  for (const bad of ['toggledevtools', 'reload', 'forcereload']) assert.ok(!roles(packaged).includes(bad), bad);
+  assert.ok(!packaged.some((m) => m.label === 'View'), 'no View menu');
+  for (const r of ['hide', 'hideothers', 'quit', 'undo', 'redo', 'cut', 'copy', 'paste', 'selectall']) assert.ok(roles(packaged).includes(r), r);
+  assert.ok(packaged[0].submenu.some((i) => i.label === 'Settings…' && i.accelerator === 'CommandOrControl+,'));
+  assert.ok(roles(make(false)).includes('toggledevtools'), 'dev builds keep the View menu');
+
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  const main = read('main.ts');
+  assert.match(main, /Menu\.setApplicationMenu\(/);
+  assert.equal((main.match(/webPreferences: \{/g) || []).length, (main.match(/devTools: !app\.isPackaged/g) || []).length, 'every window in main.ts');
+  assert.match(read('pageLoader.ts'), /devTools: !app\.isPackaged/);
+  assert.match(read('security.ts'), /POPUP_OPTIONS = \{[^]*?devTools: !app\??\.isPackaged/);
+});
+
+test('NM-27: URLs in log lines keep only origin and path', () => {
+  const { redactUrl, redactUrls } = dist('netGuard.js');
+  assert.equal(redactUrl('https://x.example/feed?token=abc#f'), 'https://x.example/feed');
+  assert.equal(redactUrl('not a url'), '<invalid url>');
+  assert.equal(redactUrl('https://user:pw@x.example/a'), 'https://x.example/a');
+  assert.equal(
+    redactUrls("Error: ERR_FAILED (-2) loading 'https://x.example/feed?token=abc' (see https://y.example/p?q=1)."),
+    "Error: ERR_FAILED (-2) loading 'https://x.example/feed' (see https://y.example/p)."
+  );
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  assert.match(read('log.ts'), /\$\{redactUrls\(msg\)\}/, 'the log writer redacts every line');
+  assert.match(read('rss.ts'), /RSS \$\{redactUrl\(feed\)\} failed/);
+  assert.match(read('watcher.ts'), /Preview failed for \$\{redactUrl\(s\.url\)\}/);
+});
+
+test('NM-28: a chunked body over the cap is refused while streaming, never buffered whole', async () => {
+  const { readCappedBytes } = dist('netGuard.js');
+  const CHUNK = 64 * 1024;
+  const MAX = 5 * 1024 * 1024;
+  let pulled = 0;
+  const body = new ReadableStream(
+    {
+      pull(c) {
+        if (pulled >= 6 * 1024 * 1024) return c.close();
+        pulled += CHUNK;
+        c.enqueue(new Uint8Array(CHUNK));
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  await assert.rejects(readCappedBytes(new Response(body), MAX), /too large/);
+  assert.ok(pulled <= MAX + CHUNK, `read ${pulled} bytes, at most max + one chunk`);
+  assert.equal((await readCappedBytes(new Response(new Uint8Array(1000)), MAX)).byteLength, 1000);
+  await assert.rejects(readCappedBytes(new Response('x', { headers: { 'content-length': String(MAX + 1) } }), MAX), /too large/);
+  const theme = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'theme.ts'), 'utf8');
+  assert.doesNotMatch(theme, /arrayBuffer\(\)/);
+  assert.match(theme, /readCappedBytes\(res, FETCH_MAX_BYTES\)/);
+});

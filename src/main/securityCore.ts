@@ -109,3 +109,37 @@ export function downloadAllowed(o: { hidden: boolean; gesture: boolean }): boole
 export function identityPopupAllowed(isProvider: boolean, gate: ExternalOpenGate, contentsId: number, now: number): boolean {
   return isProvider && gate.allow(contentsId, now);
 }
+
+/** The only permissions a site tab can get, and only for the source's own top-level page (NM-23). */
+export const SITE_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
+
+/**
+ * Video players that articles embed in an iframe and that may go full screen, on a source's own
+ * page only. Their pages show the provider's player, not something an ad controls, and the native
+ * strip still names the tab's real host. Every other iframe, ads included, is refused (NM-23).
+ */
+export const VIDEO_EMBED_HOSTS = ['youtube.com', 'youtube-nocookie.com', 'vimeo.com', 'dailymotion.com', 'players.brightcove.net', 'jwplayer.com', 'jwplatform.com'];
+
+const httpsHost = (url: string) => {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' ? u.hostname.toLowerCase().replace(/\.$/, '') : '';
+  } catch {
+    return '';
+  }
+};
+const onHosts = (host: string, hosts: readonly string[]) => !!host && hosts.some((h) => host === h || host.endsWith('.' + h));
+
+/**
+ * May a site tab's frame use this permission (NM-23)? Full screen and sanitized clipboard writes
+ * only, for the main frame on the source's own hosts. Besides that, full screen (never the
+ * clipboard) for a known video player's iframe, when the tab's top page (`topUrl`) is the
+ * source's own. Before, any frame, ads included, could take the window into macOS full screen and
+ * hide the toolbar's real-host label.
+ */
+export function permissionAllowed(o: { permission: string; isMainFrame: boolean; requestingUrl: string; topUrl?: string; source: { hosts: string[] } | undefined }): boolean {
+  if (!SITE_PERMISSIONS.has(o.permission) || !o.source) return false;
+  const host = httpsHost(o.requestingUrl);
+  if (o.isMainFrame) return onHosts(host, o.source.hosts);
+  return o.permission === 'fullscreen' && onHosts(host, VIDEO_EMBED_HOSTS) && onHosts(httpsHost(o.topUrl ?? ''), o.source.hosts);
+}

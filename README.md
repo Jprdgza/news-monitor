@@ -40,7 +40,7 @@ Requires macOS 12 or later.
 Two macOS prompts come with each update, because the app isn't signed with a paid Apple Developer ID:
 
 - The new download needs **Open Anyway** once (as above).
-- After it reopens, macOS asks for your Mac password so the new version can unlock your saved sign-ins. Enter it and click **Always Allow**, but only right after an update you started yourself from a DMG you downloaded from Releases. If this prompt for *News Monitor Safe Storage* appears at any other time, click **Deny**: another program may be trying to read your sign-ins. (Deny signs you out of your papers until the next real update; nothing else is lost.)
+- After it reopens, macOS may show its own Keychain dialog asking whether News Monitor can use *News Monitor Safe Storage*, so the new version can unlock your saved sign-ins. That real dialog appears only right after you installed an update yourself, from a DMG you downloaded from Releases; approve it with **Always Allow**. If it appears at any other time, click **Deny**: another program may be trying to read your sign-ins. (Deny signs you out of your papers until the next real update; nothing else is lost.) A password request shown inside a web page, or in one of the app's tabs, is always fake. News Monitor never asks for your Mac password itself.
 
 ## Build from source
 

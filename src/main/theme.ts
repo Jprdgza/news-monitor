@@ -12,6 +12,7 @@ import dns from 'node:dns';
 import { isPublicHttpUrl, resolvesToPublicIps, type Config } from './configCore';
 import { getConfig } from './config';
 import { log } from './log';
+import { readCappedBytes } from './netGuard';
 
 export type Flavor = 'latte' | 'frappe' | 'macchiato' | 'mocha';
 
@@ -238,10 +239,12 @@ export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefin
     try {
       const res = await e.sender.session.fetch(url, { signal: AbortSignal.timeout(15_000), credentials: 'omit', redirect: 'error' });
       const type = res.headers.get('content-type') || '';
-      if (!res.ok || !FETCH_TYPES.test(type) || Number(res.headers.get('content-length') || 0) > FETCH_MAX_BYTES) return null;
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength > FETCH_MAX_BYTES) return null;
-      return { type, body: new Uint8Array(buf) };
+      if (!res.ok || !FETCH_TYPES.test(type)) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      // Stops reading as soon as the body passes the cap, with or without a Content-Length (NM-28).
+      return { type, body: await readCappedBytes(res, FETCH_MAX_BYTES) };
     } catch {
       return null;
     }

@@ -8,6 +8,10 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.removeAllListeners('state');
     ipcRenderer.on('state', (_e, s) => fn(s));
   },
+  onOpenSettings: (fn: () => void) => {
+    ipcRenderer.removeAllListeners('open-settings');
+    ipcRenderer.on('open-settings', () => fn());
+  },
   getState: invoke('getState'),
   selectTab: invoke('selectTab'),
   nav: invoke('nav'),

@@ -9,6 +9,7 @@ import { notify } from './notify';
 import { runInHiddenPage } from './pageLoader';
 import { preferenceBoost } from './prefs';
 import { fetchRss } from './rss';
+import { assertPublicHost, redactUrl } from './netGuard';
 import { isDaytime, nextDelayMs } from './schedule';
 import { buildContext, findRelated, isTopSlot, sameEvent, scoreStory, type PageContext } from './scoring';
 import { prepareSession } from './sessions';
@@ -73,6 +74,8 @@ export class Watcher extends EventEmitter {
         prepareSession(source.id);
         let result: ExtractionResult | null = null;
         try {
+          // Custom sources: the host must still resolve to public addresses right now (NM-22).
+          if (source.custom) await assertPublicHost(source.homeUrl);
           result = await runInHiddenPage<ExtractionResult>(source.id, source.homeUrl, extractionScript(source), {
             images: cfg.efficiency.loadImagesInChecks,
           });
@@ -278,7 +281,7 @@ export class Watcher extends EventEmitter {
           if (text) s.preview = text;
           log.info(`Preview ${s.sourceId.toUpperCase()} "${s.headline.slice(0, 50)}": ${text ? text.slice(0, 80) + '…' : '(none)'}`);
         } catch (err) {
-          log.warn(`Preview failed for ${s.url}: ${err}`);
+          log.warn(`Preview failed for ${redactUrl(s.url)}: ${err}`);
         }
         store.saveStories();
         this.emit('stories');

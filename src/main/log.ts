@@ -2,13 +2,15 @@
 import { app, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { redactUrls } from './netGuard';
 
 export const logPath = () => path.join(app.getPath('userData'), 'logs', 'news-monitor.log');
 
 let fixedModes = false;
 
 function write(level: string, msg: string) {
-  const line = `${new Date().toISOString()} [${level}] ${msg}`;
+  // No query strings or fragments in the log, wherever a URL comes from (NM-27).
+  const line = `${new Date().toISOString()} [${level}] ${redactUrls(msg)}`;
   console.log(line);
   try {
     const file = logPath();

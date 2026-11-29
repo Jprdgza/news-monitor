@@ -2,9 +2,10 @@
 // script inside it, and destroys the window. One page at a time, nothing else fetched.
 // These windows skip images, video and web fonts (see sessions.ts) and are destroyed right
 // after use, so nothing keeps running between checks.
-import { BrowserWindow } from 'electron';
+import { app, BrowserWindow } from 'electron';
 import { lightweightContents } from './sessions';
 import { partitionFor } from './sources';
+import { redactUrl } from './netGuard';
 
 const ISOLATED_WORLD = 1066;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -30,6 +31,7 @@ export async function runInHiddenPage<T>(
       webgl: false,
       spellcheck: false,
       autoplayPolicy: 'document-user-activation-required',
+      devTools: !app.isPackaged, // NM-25
     },
   });
   const id = win.webContents.id;
@@ -39,7 +41,7 @@ export async function runInHiddenPage<T>(
 
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out loading ${url}`)), timeoutMs);
+    timer = setTimeout(() => reject(new Error(`timed out loading ${redactUrl(url)}`)), timeoutMs);
   });
   try {
     const work = (async () => {

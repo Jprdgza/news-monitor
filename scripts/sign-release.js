@@ -70,10 +70,16 @@ if (require.main === module) {
     console.error('Pipe the private key in from the Keychain; see docs/RELEASE-SIGNING.md.');
     process.exit(1);
   }
-  try {
-    process.exit(main(process.argv.slice(2), fs.readFileSync(0, 'utf8')));
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
-  }
+  // Read stdin as a stream: a synchronous read fails with EAGAIN while the Keychain prompt is still
+  // waiting for the user to click Allow.
+  const chunks = [];
+  process.stdin.on('data', (c) => chunks.push(c));
+  process.stdin.on('end', () => {
+    try {
+      process.exit(main(process.argv.slice(2), Buffer.concat(chunks).toString('utf8')));
+    } catch (err) {
+      console.error(err.message);
+      process.exit(1);
+    }
+  });
 }

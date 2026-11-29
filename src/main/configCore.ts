@@ -127,7 +127,9 @@ export function isPublicHttpUrl(url: string): boolean {
   }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
   if (u.username || u.password) return false;
-  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  // One trailing dot is the same host ("localhost." is localhost) and would beat every suffix check (NM-22).
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h.endsWith('.')) return false;
   if (!h.includes('.') || /\.(local|localhost|internal|lan|home|test)$/.test(h)) return false;
   if (/^[\d.]+$/.test(h)) return isPublicIp(h);
   if (h.includes(':')) return false; // IPv6 literals
