@@ -223,7 +223,7 @@ test('rss: entities decode once, unsafe links are skipped', () => {
   const out = [];
   parseFeed(
     '<rss><item><title>Good</title><link>https://a.com/1</link></item><item><title>Bad</title><link>javascript:alert(1)</link></item></rss>',
-    { livePattern: '/live/' },
+    { livePattern: '/live/', hosts: ['a.com'] },
     out,
     new Set()
   );

@@ -5,14 +5,22 @@ import path from 'node:path';
 
 export const logPath = () => path.join(app.getPath('userData'), 'logs', 'news-monitor.log');
 
+let fixedModes = false;
+
 function write(level: string, msg: string) {
   const line = `${new Date().toISOString()} [${level}] ${msg}`;
   console.log(line);
   try {
     const file = logPath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Owner-only, like the other data files: the log names sources, headlines and page hosts (NM-15).
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     if (fs.existsSync(file) && fs.statSync(file).size > 5_000_000) fs.renameSync(file, file + '.old');
-    fs.appendFileSync(file, line + '\n');
+    fs.appendFileSync(file, line + '\n', { mode: 0o600 });
+    if (!fixedModes) {
+      fixedModes = true; // files made by older versions were world-readable
+      fs.chmodSync(path.dirname(file), 0o700);
+      for (const f of [file, file + '.old']) if (fs.existsSync(f)) fs.chmodSync(f, 0o600);
+    }
   } catch {
     /* logging must never crash the app */
   }

@@ -7,11 +7,12 @@
 //
 // Create the certificate once with Keychain Access → Certificate Assistant → Create a
 // Certificate…, name "News Monitor Local Signing", type "Code Signing".
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
 const NAME = process.env.NEWS_MONITOR_SIGNING_IDENTITY || 'News Monitor Local Signing';
+const ENTITLEMENTS = path.join(__dirname, '..', 'build', 'entitlements.mac.plist');
 
 function identity() {
   try {
@@ -29,13 +30,20 @@ function signApp(app) {
     console.log(`sign-local: no "${NAME}" certificate; keeping the ad-hoc signature.`);
     return;
   }
-  const sign = (target, deep) =>
-    execFileSync('codesign', ['--force', ...(deep ? ['--deep'] : []), '--timestamp=none', '--sign', id, target], { stdio: 'inherit' });
+  // Keep the hardened runtime (NM-04): without --options runtime, re-signing would drop it and
+  // DYLD_INSERT_LIBRARIES could load another program's code into the app.
+  const sign = (target, deep) => {
+    const entitlements = target.endsWith('.app') ? ['--entitlements', ENTITLEMENTS] : [];
+    execFileSync('codesign', ['--force', ...(deep ? ['--deep'] : []), '--options', 'runtime', ...entitlements, '--timestamp=none', '--sign', id, target], { stdio: 'inherit' });
+  };
   // Inside-out: helpers and frameworks first, then the app itself.
   const frameworks = path.join(app, 'Contents', 'Frameworks');
   for (const item of fs.readdirSync(frameworks)) sign(path.join(frameworks, item), true);
   sign(app, false);
   execFileSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
+  // codesign -dv prints to stderr; the flags line reads e.g. "flags=0x10000(runtime)".
+  const shown = spawnSync('codesign', ['-dv', app], { encoding: 'utf8' }).stderr || '';
+  if (!/flags=0x[0-9a-f]+\([^)]*runtime/.test(shown)) throw new Error('sign-local: the app is not signed with the hardened runtime');
   console.log(`sign-local: signed ${path.basename(app)} with "${NAME}"`);
 }
 

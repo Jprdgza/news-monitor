@@ -405,9 +405,16 @@ async function addSource() {
   const cfg = collect();
   cfg.sources.custom.push({ id: unique, name: name || u.hostname.replace(/^www\./, ''), homeUrl: u.toString(), ...(rss ? { rssUrl: rss } : {}), requiresLogin: $<HTMLInputElement>('new-login').checked });
   cfg.sources.enabled.push(unique);
-  await api.saveConfig(cfg);
+  const saved = await api.saveConfig(cfg);
+  // The main process drops sources on localhost, the LAN or a private address, and http feeds (NM-10).
+  const kept = saved?.sources?.custom?.find((c: any) => c.id === unique);
+  if (!kept) {
+    await renderSettings();
+    $('add-msg').textContent = 'That address isn\'t a public website, so it can\'t be added.';
+    return;
+  }
   await renderSettings();
-  flash(`Added ${name || u.hostname}. It's checked from the next run.`);
+  flash(rss && !kept.rssUrl ? `Added ${name || u.hostname} without its feed: feeds must be public https addresses.` : `Added ${name || u.hostname}. It's checked from the next run.`);
 }
 
 /** Read the form back into the config being edited. */

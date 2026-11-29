@@ -12,7 +12,7 @@ import { fetchRss } from './rss';
 import { isDaytime, nextDelayMs } from './schedule';
 import { buildContext, findRelated, isTopSlot, sameEvent, scoreStory, type PageContext } from './scoring';
 import { prepareSession } from './sessions';
-import { activeSources, extractionScript, isLiveUrl, previewScript, findSource, type ExtractionResult, type RawHeadline, type SourceDef } from './sources';
+import { activeSources, extractionScript, isLiveUrl, ownsUrl, previewScript, findSource, type ExtractionResult, type RawHeadline, type SourceDef } from './sources';
 import { store, type Story } from './store';
 import { classify } from './topics';
 
@@ -271,7 +271,8 @@ export class Watcher extends EventEmitter {
       for (const s of queue) {
         s.previewTried = true;
         const source = findSource(cfg, s.sourceId);
-        if (!source) continue;
+        // Only load the source's own pages in its signed-in session (NM-02).
+        if (!source || !ownsUrl(source, s.url) || !s.url.startsWith('https:')) continue;
         try {
           const text = await runInHiddenPage<string>(source.id, s.url, previewScript(), { settleMs: 2000, timeoutMs: 45_000 });
           if (text) s.preview = text;

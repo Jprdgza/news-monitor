@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened runtime entitlements (NM-04). V8 needs JIT.
+  disable-library-validation is required while the app is signed ad hoc or with the self-signed
+  "News Monitor Local Signing" certificate: neither has a Team ID, so library validation refuses
+  Electron's own frameworks and the app can't start. It does not re-enable DYLD_INSERT_LIBRARIES
+  (checked on macOS: an injected library runs in 1.0.3 and is ignored by this build). Drop it once
+  the app is signed with an Apple Developer ID.
+  Never add com.apple.security.cs.allow-dyld-environment-variables: it lets another program load
+  its code into News Monitor and read the Keychain key that decrypts your sign-in cookies.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

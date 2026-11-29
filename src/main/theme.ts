@@ -8,7 +8,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ipcMain, type WebContents } from 'electron';
-import { isPublicHttpUrl, type Config } from './configCore';
+import dns from 'node:dns';
+import { isPublicHttpUrl, resolvesToPublicIps, type Config } from './configCore';
 import { getConfig } from './config';
 import { log } from './log';
 
@@ -217,8 +218,9 @@ const FETCH_MAX_BYTES = 5 * 1024 * 1024;
 /**
  * Answer the preload's questions. `sourceOf` maps a WebContents to the source whose visible tab
  * it is (or undefined for anything else, e.g. hidden check windows, which are never themed).
+ * `ownsUrl` says whether a URL is on that source's own site.
  */
-export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefined) {
+export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefined, ownsUrl: (sourceId: string, url: string) => boolean) {
   ipcMain.on('nm-theme:get', (e) => {
     const id = sourceOf(e.sender);
     e.returnValue = id ? themePayload(getConfig(), id, e.senderFrame?.url || e.sender.getURL()) : null;
@@ -226,8 +228,15 @@ export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefin
   ipcMain.handle('nm-theme:fetch', async (e, url: unknown) => {
     const id = sourceOf(e.sender);
     if (!id || typeof url !== 'string' || url.length > 4000 || !isPublicHttpUrl(url) || !themedFor(getConfig(), id)) return null;
+    // Only the source's own frames may use this fetch, not ad or other third-party iframes (NM-05).
+    const frameUrl = e.senderFrame?.url ?? '';
+    if (!frameUrl || !ownsUrl(id, frameUrl)) return null;
+    // The host name must not lead to the Mac itself or the LAN (e.g. 127.0.0.1.nip.io).
+    // A DNS answer can still change between this check and the fetch; the frame check above is
+    // what keeps third-party pages from trying.
+    if (!(await resolvesToPublicIps(new URL(url).hostname, dns.promises.lookup as never))) return null;
     try {
-      const res = await e.sender.session.fetch(url, { signal: AbortSignal.timeout(15_000), credentials: 'omit' });
+      const res = await e.sender.session.fetch(url, { signal: AbortSignal.timeout(15_000), credentials: 'omit', redirect: 'error' });
       const type = res.headers.get('content-type') || '';
       if (!res.ok || !FETCH_TYPES.test(type) || Number(res.headers.get('content-length') || 0) > FETCH_MAX_BYTES) return null;
       const buf = await res.arrayBuffer();

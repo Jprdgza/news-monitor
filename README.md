@@ -35,12 +35,12 @@ You only do this once per download. Or, in Terminal: `xattr -dr com.apple.quaran
 
 Requires macOS 12 or later.
 
-**Updating:** News Monitor tells you when a new version is out (in the status bar, the menu bar menu and a notification; you can turn this off in Settings → Updates). Click **Download**, open the DMG and double-click **News Monitor**, then click **Update**. It closes the running copy, replaces it in Applications, ejects the DMG and reopens. Your sources, settings and sign-ins are kept, because they live in your user folder, not inside the app.
+**Updating:** News Monitor tells you when a new version is out (in the status bar, the menu bar menu and a notification; you can turn this off in Settings → Updates). Click **Download**, open the DMG and double-click **News Monitor**, then click **Update**. It closes the running copy, replaces it in Applications, ejects the DMG and reopens. Your sources, settings and sign-ins are kept, because they live in your user folder, not inside the app. Once a release key is built in, the app downloads the DMG itself and opens it only if its signature checks out; an unsigned or altered update is refused (see [docs/RELEASE-SIGNING.md](docs/RELEASE-SIGNING.md)).
 
 Two macOS prompts come with each update, because the app isn't signed with a paid Apple Developer ID:
 
 - The new download needs **Open Anyway** once (as above).
-- After it reopens, macOS asks for your Mac password so the new version can unlock your saved sign-ins. Enter it and click **Always Allow**. Clicking **Deny** would leave you signed out of your papers.
+- After it reopens, macOS asks for your Mac password so the new version can unlock your saved sign-ins. Enter it and click **Always Allow**, but only right after an update you started yourself from a DMG you downloaded from Releases. If this prompt for *News Monitor Safe Storage* appears at any other time, click **Deny**: another program may be trying to read your sign-ins. (Deny signs you out of your papers until the next real update; nothing else is lost.)
 
 ## Build from source
 
@@ -49,10 +49,12 @@ Requires macOS and Node.js 22 or newer.
 ```bash
 git clone https://github.com/Jprdgza/news-monitor.git
 cd news-monitor
-npm run setup        # installs dependencies and downloads Electron
+npm run setup        # installs the exact locked dependencies and downloads Electron
 npm run pack         # builds release/mac-arm64/News Monitor.app
 npm run dist         # builds the DMGs and zips for both architectures
 ```
+
+`.npmrc` turns off dependency install scripts, so a compromised package can't run code just by being installed; `npm run setup` downloads Electron itself.
 
 Copy `News Monitor.app` to `/Applications` and open it. The build is ad-hoc signed, so the first launch may need right-click → **Open**. Run from `/Applications`, it registers itself to start at login.
 
@@ -167,7 +169,8 @@ Data lives in `~/Library/Application Support/News Monitor/`:
 ## Privacy
 
 - Your browsing sessions, history and reading habits stay on your Mac.
-- The app contacts only the news sites you enable, their public RSS feeds, and Ghostery's CDN, from which it downloads the blocklists once a week.
+- The app contacts only the news sites you enable, their public RSS feeds, GitHub (the ad-block lists, downloaded once a week from Ghostery's repository on raw.githubusercontent.com, and the daily update check on api.github.com), and, with a reading theme on, the hosts of the stylesheets a page uses.
+- The ad blocker only hides and blocks. Script snippets and replacement files from the downloaded lists are never run in pages.
 - It reads front pages at roughly the pace a person would. It never crawls, bulk-downloads articles, or republishes anything.
 
 ## Development
@@ -202,11 +205,11 @@ src/renderer/      the interface (plain TypeScript, no framework)
 - News pages run sandboxed. The only preloads in their frames are the ad blocker's and the theme's, both in an isolated world. Permission requests (camera, location, notifications, …) are denied.
 - The extractor runs in an isolated JavaScript world, so a page can't tamper with it.
 - Links only open in your browser if they are `http(s)`.
-- **Your sign-ins are encrypted at rest.** Cookies are encrypted with a key kept in the macOS Keychain, so another program can't lift your sessions by copying the app's files. Cookies saved by older versions are re-encrypted once, and the plain-text copies are then removed from disk.
+- **Your sign-ins are encrypted at rest.** Cookies are encrypted with a key kept in the macOS Keychain, so another program can't lift your sessions by copying the app's files. Cookies saved by older versions are re-encrypted once, and the plain-text copies are then removed from disk. If that can't be confirmed within three launches, the plain-text copies are removed anyway, which may sign you out of a source.
 - **No debugging backdoor.** The packaged app refuses to start with `--remote-debugging-port` or `--inspect`, and the `RunAsNode`, `NODE_OPTIONS` and inspector fuses are off. The app's code is integrity-checked at launch (asar integrity fuse).
 - **Phishing-resistant sign-in.** Publisher sign-in happens inside the source's tab, whose real host is always shown in the toolbar (with "Not secure" on plain HTTP). Popups open only for Google, Apple, Facebook and Microsoft sign-in, and their title bar always shows the real host. Blank windows, which a page could fill with a fake form, never open.
 - New sign-ins are written to disk within seconds and again before quitting, so a crash doesn't sign you out.
-- Cookies are never logged, sent anywhere, or read by the app outside Chromium's own cookie store.
+- Cookies are never logged or sent anywhere. The app reads its cookie file directly only to move cookies saved by older versions into encrypted storage; otherwise only Chromium reads them.
 
 ## License
 

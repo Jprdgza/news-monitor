@@ -129,12 +129,61 @@ export function isPublicHttpUrl(url: string): boolean {
   if (u.username || u.password) return false;
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!h.includes('.') || /\.(local|localhost|internal|lan|home|test)$/.test(h)) return false;
-  if (/^[\d.]+$/.test(h)) {
-    const [a, b] = h.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return false;
-  }
+  if (/^[\d.]+$/.test(h)) return isPublicIp(h);
   if (h.includes(':')) return false; // IPv6 literals
   return true;
+}
+
+/**
+ * Is this IP address on the public internet? Private, loopback, link-local, carrier-grade NAT,
+ * benchmarking, documentation, multicast and reserved ranges are not (NM-05).
+ */
+export function isPublicIp(ip: string): boolean {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b, c] = v4.slice(1).map(Number);
+    if (v4.slice(1).some((n) => Number(n) > 255)) return false;
+    return !(
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+      (a === 192 && b === 88 && c === 99) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 224 // multicast 224/4, reserved 240/4, broadcast
+    );
+  }
+  const v6 = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!v6.includes(':')) return false;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
+  if (mapped) return isPublicIp(mapped[1]);
+  if (v6 === '::' || v6 === '::1') return false;
+  // Global unicast is 2000::/3. Everything else (link-local fe80::/10, unique-local fc00::/7,
+  // multicast ff00::/8, NAT64 and other special prefixes) is refused.
+  if (!/^[23][0-9a-f]{0,3}:/.test(v6)) return false;
+  if (/^2001:(db8|0?0?0?0?):/.test(v6) || /^2002:/.test(v6)) return false; // documentation, Teredo, 6to4
+  return true;
+}
+
+/**
+ * Does every address this host name resolves to sit on the public internet? Catches names such
+ * as 127.0.0.1.nip.io that point at the Mac itself or the LAN while looking public (NM-05).
+ * `lookup` is dns.promises.lookup in the app and a stub in tests.
+ */
+export async function resolvesToPublicIps(
+  host: string,
+  lookup: (host: string, opts: { all: true; verbatim: true }) => Promise<{ address: string }[]>
+): Promise<boolean> {
+  try {
+    const addrs = await lookup(host.replace(/^\[|\]$/g, ''), { all: true, verbatim: true });
+    return addrs.length > 0 && addrs.every((a) => isPublicIp(a.address));
+  } catch {
+    return false;
+  }
 }
 
 function validRegex(s: unknown): s is string {
@@ -151,12 +200,14 @@ function sanitizeCustom(list: unknown): CustomSourceInput[] {
   if (!Array.isArray(list)) return [];
   const out: CustomSourceInput[] = [];
   for (const c of list.slice(0, 30)) {
-    if (!isObj(c) || !ID.test(String(c.id)) || !isHttpUrl(c.homeUrl, true)) continue;
+    // Public https sites only: a custom source gets a signed-in session and background checks,
+    // which must not be pointed at the Mac itself or the LAN (NM-10).
+    if (!isObj(c) || !ID.test(String(c.id)) || !isHttpUrl(c.homeUrl, true) || !isPublicHttpUrl(String(c.homeUrl))) continue;
     out.push({
       id: String(c.id),
       name: String(c.name || c.id).slice(0, 60),
       homeUrl: String(c.homeUrl),
-      ...(isHttpUrl(c.rssUrl) ? { rssUrl: String(c.rssUrl) } : {}),
+      ...(isHttpUrl(c.rssUrl, true) && isPublicHttpUrl(String(c.rssUrl)) ? { rssUrl: String(c.rssUrl) } : {}),
       ...(validRegex(c.articlePattern) && c.articlePattern ? { articlePattern: c.articlePattern } : {}),
       requiresLogin: !!c.requiresLogin,
     });

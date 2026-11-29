@@ -7,6 +7,27 @@ import { log } from './log';
 
 const MAX_BYTES = 3_000_000;
 
+/** Read a response body, giving up as soon as it passes `max` bytes instead of buffering it all first (NM-03). */
+export async function readCapped(res: Response, max: number): Promise<string> {
+  const declared = Number(res.headers.get('content-length'));
+  if (declared > max) throw new Error('feed too large');
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new Error('feed too large');
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 export async function fetchRss(source: SourceDef): Promise<RawHeadline[]> {
   const ses = session.fromPartition(partitionFor(source.id));
   const out: RawHeadline[] = [];
@@ -15,8 +36,7 @@ export async function fetchRss(source: SourceDef): Promise<RawHeadline[]> {
     try {
       const res = await ses.fetch(feed, { signal: AbortSignal.timeout(20_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const xml = await res.text();
-      if (xml.length > MAX_BYTES) throw new Error('feed too large');
+      const xml = await readCapped(res, MAX_BYTES);
       parseFeed(xml, source, out, seen);
     } catch (err) {
       log.warn(`${source.short} RSS ${feed} failed: ${err}`);

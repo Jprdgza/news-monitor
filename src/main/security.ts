@@ -5,8 +5,9 @@
 //   macOS Keychain (the enableCookieEncryption fuse). migrateCookies() re-encrypts cookies that
 //   were stored before encryption was turned on, then compacts the database so the old plain-text
 //   copies don't linger in free pages.
-// - Another program relaunching the app with a remote-debugging port, which would expose every
-//   session over DevTools: refused in packaged builds.
+// - Another program relaunching the app with a remote-debugging port, a proxy, certificate checks
+//   turned off or any other Chromium switch that would expose every session: packaged builds accept
+//   only the app's own flags and exit on anything else.
 // - Phishing through popups: a page (or an ad inside it) opening a window that only looks like a
 //   sign-in page. Popups are limited to a short list of identity providers, and their title bar
 //   always shows the real host.
@@ -16,15 +17,17 @@ import { app, type BrowserWindow, type Session } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './log';
+import { cookieMigrationAfterFailure, DANGEROUS_SWITCHES, unexpectedLaunchArg } from './securityCore';
 
-const DEBUG_SWITCHES = ['remote-debugging-port', 'remote-debugging-pipe', 'remote-debugging-address', 'inspect', 'inspect-brk', 'inspect-port'];
-
-/** Exit at once if a packaged build was started with a debugging switch. Call before anything else. */
-export function refuseRemoteDebugging() {
+/**
+ * Exit at once if a packaged build was started with anything but its own flags (NM-01).
+ * Call before anything else, so Chromium never acts on a proxy, certificate or debugging switch.
+ */
+export function refuseUnexpectedSwitches() {
   if (!app.isPackaged) return;
-  const bad = DEBUG_SWITCHES.find((s) => app.commandLine.hasSwitch(s)) ?? process.argv.find((a) => /^--(remote-debugging|inspect)/i.test(a));
-  if (bad) {
-    console.error('News Monitor does not run with debugging switches.');
+  const bad = unexpectedLaunchArg(process.argv.slice(1)) ?? DANGEROUS_SWITCHES.find((s) => app.commandLine.hasSwitch(s));
+  if (bad !== undefined) {
+    console.error('News Monitor only accepts --dry-run, --once, --check-sources and --test-notification.');
     app.exit(1);
   }
 }
@@ -95,6 +98,8 @@ interface Marker {
   reencrypted?: boolean;
   compacted?: boolean;
   counts?: Record<string, number>;
+  /** Launches whose check failed so far (NM-09). */
+  attempts?: number;
 }
 
 function readMarker(): Marker {
@@ -190,9 +195,32 @@ export function prepareCookieMigration() {
     fs.rmSync(backupDir(), { recursive: true, force: true });
     writeMarker({ ...m, compacted: true });
     log.info('Sign-in cookies are encrypted at rest; plain-text copies removed');
-  } else {
-    writeMarker({ ...m, reencrypted: false }); // try again next launch
+    return;
   }
+  const next = cookieMigrationAfterFailure(m.attempts);
+  if (!next.giveUp) {
+    writeMarker({ ...m, reencrypted: false, attempts: next.attempts }); // try again next launch
+    return;
+  }
+  // Don't keep plain-text cookies around indefinitely (NM-09). Any cookie that still couldn't be
+  // re-encrypted is dropped; at worst that signs you out of one site.
+  for (const d of dbs) {
+    try {
+      const db = openDb(d.file);
+      try {
+        db.exec('DELETE FROM cookies WHERE length(value) > 0');
+        db.exec('VACUUM');
+      } finally {
+        db.close();
+      }
+      for (const extra of ['-journal', '-wal']) fs.rmSync(d.file + extra, { force: true });
+    } catch (err) {
+      log.warn(`Could not clear plain-text cookies for ${d.id}: ${err}`);
+    }
+  }
+  fs.rmSync(backupDir(), { recursive: true, force: true });
+  writeMarker({ ...m, compacted: true, attempts: next.attempts });
+  log.warn(`Cookie re-encryption didn't verify after ${next.attempts} launches; removed the plain-text backup and any plain-text cookies left. Sign in again if a source shows you signed out.`);
 }
 
 /** Phase 2, after sessions are ready: rewrite every cookie so Chromium stores it encrypted. */

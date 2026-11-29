@@ -1,6 +1,10 @@
 // Updates, without an auto-updater:
 // - Notice: about once a day, ask GitHub for the latest release. If it's newer, the app shows a
 //   notice whose button downloads the right DMG. Nothing is installed without you.
+// - Signature: once a release key is set in updateKey.ts, the app downloads the DMG itself, checks
+//   its Ed25519 signature (the `.sig` file published next to it) and only then opens it. An update
+//   without a valid signature is refused, so a hijacked release can't ship code. Until the key is
+//   set, the button opens the DMG in your browser as before.
 // - Installer: open the downloaded DMG and double-click News Monitor. Run from a disk image (or
 //   from a download macOS has moved aside, "App Translocation"), the app offers to install or
 //   update itself: it quits the copy that's running (which saves sign-ins on the way out),
@@ -12,11 +16,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { log } from './log';
+import { UPDATE_PUBLIC_KEY } from './updateKey';
+import { SIGNATURE_SUFFIX, verifyUpdateFile } from './updateVerify';
 
 const REPO = 'Jprdgza/news-monitor';
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const EXE_SUFFIX = '/News Monitor.app/Contents/MacOS/News Monitor';
 const DAY = 24 * 3_600_000;
+const MAX_DMG_BYTES = 600_000_000;
 
 // ---------- version helpers ----------
 
@@ -36,6 +43,9 @@ export interface AvailableUpdate {
   /** The DMG for this Mac's processor, or the release page if there isn't one. */
   downloadUrl: string;
   pageUrl: string;
+  /** The DMG's file name and its signature's URL, when the release has them. */
+  fileName?: string;
+  signatureUrl?: string;
 }
 
 /** Pick out the newer version (if any) from a GitHub "latest release" response. */
@@ -48,14 +58,16 @@ export function parseRelease(json: unknown, current: string, arch: string): Avai
   const pageUrl = typeof r.html_url === 'string' && r.html_url.startsWith(`https://github.com/${REPO}/`) ? r.html_url : RELEASES_PAGE;
   const want = arch === 'arm64' ? '-arm64.dmg' : '-x64.dmg';
   const assets = Array.isArray(r.assets) ? r.assets : [];
-  const dmg = assets.find(
-    (a: any) =>
-      typeof a?.name === 'string' &&
-      a.name.endsWith(want) &&
-      typeof a.browser_download_url === 'string' &&
-      a.browser_download_url.startsWith(`https://github.com/${REPO}/releases/download/`)
-  ) as { browser_download_url: string } | undefined;
-  return { version, downloadUrl: dmg?.browser_download_url ?? pageUrl, pageUrl };
+  const ours = (a: any, name: (n: string) => boolean) =>
+    typeof a?.name === 'string' &&
+    /^[\w.-]+$/.test(a.name) &&
+    name(a.name) &&
+    typeof a.browser_download_url === 'string' &&
+    a.browser_download_url === `https://github.com/${REPO}/releases/download/${encodeURIComponent(r.tag_name as string)}/${a.name}`;
+  const dmg = assets.find((a: any) => ours(a, (n) => n.endsWith(want))) as { name: string; browser_download_url: string } | undefined;
+  if (!dmg) return { version, downloadUrl: pageUrl, pageUrl };
+  const sig = assets.find((a: any) => ours(a, (n) => n === dmg.name + SIGNATURE_SUFFIX)) as { browser_download_url: string } | undefined;
+  return { version, downloadUrl: dmg.browser_download_url, pageUrl, fileName: dmg.name, ...(sig ? { signatureUrl: sig.browser_download_url } : {}) };
 }
 
 // ---------- the notice ----------
@@ -95,9 +107,64 @@ export function startUpdateChecks(enabled: () => boolean, onFound: (u: Available
   timer = setInterval(run, DAY);
 }
 
-/** Download the new DMG in the browser (Safari etc. save it to Downloads). */
-export function downloadUpdate() {
-  if (available) void shell.openExternal(available.downloadUrl);
+/** Read a response body into memory, refusing anything over `max` bytes. */
+async function readBytes(res: Response, max: number): Promise<Buffer> {
+  if (Number(res.headers.get('content-length')) > max) throw new Error('file too large');
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new Error('file too large');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function fetchBytes(url: string, max: number): Promise<Buffer> {
+  const res = await net.fetch(url, { credentials: 'omit', cache: 'no-store', headers: { 'User-Agent': 'News-Monitor-update' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return readBytes(res as unknown as Response, max);
+}
+
+/**
+ * Download the new DMG. With a release key set, the app downloads and verifies it, then opens it;
+ * without one, the browser downloads it (Safari etc. save it to Downloads).
+ */
+export async function downloadUpdate() {
+  const u = available;
+  if (!u) return;
+  if (!UPDATE_PUBLIC_KEY.trim()) return void shell.openExternal(u.downloadUrl);
+  const refuse = async (why: string) => {
+    log.warn(`Refused update ${u.version}: ${why}`);
+    await dialog.showMessageBox({
+      type: 'warning',
+      message: `News Monitor ${u.version} couldn't be verified, so it wasn't opened.`,
+      detail: `${why}\n\nYour current version keeps working.`,
+    });
+  };
+  if (!u.fileName || !u.signatureUrl) return refuse('This release has no signature for your Mac.');
+  try {
+    const [dmg, sig] = await Promise.all([fetchBytes(u.downloadUrl, MAX_DMG_BYTES), fetchBytes(u.signatureUrl, 1024)]);
+    if (!verifyUpdateFile(dmg, u.version, u.fileName, sig.toString('utf8'), UPDATE_PUBLIC_KEY)) {
+      return refuse('Its signature does not match the release key built into this app.');
+    }
+    const dir = fs.mkdtempSync(path.join(app.getPath('temp'), 'news-monitor-update-')); // owner-only
+    const file = path.join(dir, u.fileName);
+    fs.writeFileSync(file, dmg, { mode: 0o600, flag: 'wx' });
+    log.info(`Verified update ${u.version} (${u.fileName})`);
+    const err = await shell.openPath(file);
+    if (err) throw new Error(err);
+  } catch (err) {
+    log.warn(`Update download failed: ${err}`);
+    await dialog.showMessageBox({ type: 'warning', message: `Couldn't download News Monitor ${u.version}.`, detail: String(err instanceof Error ? err.message : err) });
+  }
 }
 
 // ---------- installing from a disk image ----------

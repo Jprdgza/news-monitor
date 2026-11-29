@@ -3,3 +3,9 @@ dist/
 release/
 .DS_Store
 *.log
+
+# Never commit signing keys
+*.pem
+*.key
+*.p8
+*.p12

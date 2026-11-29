@@ -1,5 +1,5 @@
 // App entry point: window + browsing tabs, menu bar panel, login item, sleep/wake, IPC.
-import { app, BrowserWindow, WebContentsView, Menu, Tray, ipcMain, nativeImage, powerMonitor, screen, shell, dialog } from 'electron';
+import { app, BrowserWindow, WebContentsView, Menu, Tray, ipcMain, nativeImage, powerMonitor, screen, session, shell, dialog } from 'electron';
 import path from 'node:path';
 import { getConfig, loadConfig, onConfigChange, openConfigFile, saveConfig, watchConfig, getDefaults } from './config';
 import { isHttpUrl } from './configCore';
@@ -7,16 +7,17 @@ import { alertInbox, availableDays, dayDigest, dayKey, flaggedNow, markAlertsSee
 import { log, openLogFile } from './log';
 import { notify, setNotificationClickHandler } from './notify';
 import { giveFeedback, resetPrefs } from './prefs';
-import { cleanUserAgent, initBlocker, prepareSession, refreshSessions } from './sessions';
+import { cleanUserAgent, initBlocker, prepareSession, refreshSessions, setDownloadGesture } from './sessions';
 import { activeSources, allSources, findSource, ownsUrl, partitionFor, PRESETS, extractionScript, type ExtractionResult } from './sources';
 import { runInHiddenPage } from './pageLoader';
 import { store } from './store';
 import { palette, pushTheme, registerThemeIpc, themedFor, themeOptions } from './theme';
 import { Watcher } from './watcher';
 import { availableUpdate, downloadUpdate, runInstaller, runningFromDiskImage, startUpdateChecks } from './update';
-import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseRemoteDebugging } from './security';
+import { ExternalOpenGate, GESTURE_INPUT_TYPES, identityPopupAllowed } from './securityCore';
+import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches } from './security';
 
-refuseRemoteDebugging();
+refuseUnexpectedSwitches();
 
 // Layout constants (must match styles.css).
 const TOP_BAR = 48;
@@ -46,6 +47,9 @@ interface Tab {
 }
 const tabs = new Map<string, Tab>();
 const watcher = new Watcher();
+const externalOpens = new ExternalOpenGate();
+// A download in a site tab needs a click or key press there first (NM-19).
+setDownloadGesture((wc) => externalOpens.allow(wc.id, Date.now()));
 watcher.dryRun = DRY_RUN;
 
 // Debugging aid: run against a copy of the data folder so tests never touch your real history.
@@ -71,9 +75,15 @@ app.on('second-instance', () => showWindow());
 app.on('web-contents-created', (_e, contents) => {
   contents.on('will-attach-webview', (e) => e.preventDefault());
   // Default for any page (sign-in popups included); site tabs and app windows set their own.
+  // Remember clicks and key presses, so only a link the user acted on reaches their browser (NM-08).
+  contents.on('input-event', (_e, input) => {
+    if (GESTURE_INPUT_TYPES.has(input.type)) externalOpens.noteGesture(contents.id, Date.now());
+  });
+  const id = contents.id;
+  contents.once('destroyed', () => externalOpens.forget(id));
   contents.setWindowOpenHandler(({ url }) => {
-    if (isIdentityProvider(url)) return { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS };
-    if (/^https?:/i.test(url)) shell.openExternal(url);
+    if (isIdentityProvider(url)) return signInPopup(contents, url);
+    if (/^https?:/i.test(url)) openExternalAfterGesture(contents, url);
     return { action: 'deny' };
   });
   contents.on('did-create-window', (child) => labelPopup(child, () => void flushCookies([contents.session])));
@@ -99,15 +109,26 @@ app.on('will-quit', (e) => {
 app.whenReady().then(async () => {
   if (!gotLock) return;
   if (INSTALLER) return runInstaller();
+  // The app's own windows use the default session and need no permissions at all (NM-14).
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  // The app's own windows never download anything (NM-19).
+  session.defaultSession.on('will-download', (e) => e.preventDefault());
   app.userAgentFallback = cleanUserAgent(app.userAgentFallback);
   loadConfig();
   prepareCookieMigration(); // before any session opens its cookie database
   store.load();
   watchConfig();
-  registerThemeIpc((wc) => {
-    for (const [id, tab] of tabs) if (tab.view?.webContents === wc) return id;
-    return undefined;
-  });
+  registerThemeIpc(
+    (wc) => {
+      for (const [id, tab] of tabs) if (tab.view?.webContents === wc) return id;
+      return undefined;
+    },
+    (id, url) => {
+      const source = findSource(getConfig(), id);
+      return !!source && ownsUrl(source, url);
+    }
+  );
   log.info(`News Monitor starting${DRY_RUN ? ' (dry run)' : ''}${ONCE ? ' (single check)' : ''}. userData: ${app.getPath('userData')}`);
 
   // Start at login only from /Applications (so a copy in a build folder never registers itself).
@@ -317,7 +338,7 @@ function ensureView(id: string) {
   const cfg = getConfig();
   view.setBackgroundColor(themedFor(cfg, id) ? palette(cfg).bg : '#ffffff');
   const wc = view.webContents;
-  wc.setWindowOpenHandler(({ url }) => handleNewWindow(id, url));
+  wc.setWindowOpenHandler(({ url }) => handleNewWindow(id, url, wc));
   wc.on('will-navigate', (e, url) => {
     if (!/^https?:/i.test(url)) e.preventDefault();
   });
@@ -418,7 +439,31 @@ function openStory(sourceId: string, url: string, storyId?: string) {
 }
 
 /** Links that open a new window: keep a source's links in its tab, allow sign-in popups, send the rest to the browser. */
-function handleNewWindow(sourceId: string, url: string): Electron.WindowOpenHandlerResponse {
+/** Send a page's link to the default browser only right after a click or key press in that page (NM-08). */
+function openExternalAfterGesture(wc: Electron.WebContents, url: string) {
+  if (externalOpens.allow(wc.id, Date.now())) {
+    void shell.openExternal(url);
+  } else {
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      /* logged without a host */
+    }
+    log.info(`Blocked a page from opening ${host || 'a link'} in your browser without a click`);
+  }
+}
+
+/** A sign-in popup opens only right after a click or key press in the page that asks for it (NM-20). */
+function signInPopup(wc: Electron.WebContents, url: string): Electron.WindowOpenHandlerResponse {
+  if (identityPopupAllowed(isIdentityProvider(url), externalOpens, wc.id, Date.now())) {
+    return { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS };
+  }
+  log.info(`Blocked a sign-in popup to ${new URL(url).hostname} that a page opened without a click`);
+  return { action: 'deny' };
+}
+
+function handleNewWindow(sourceId: string, url: string, wc: Electron.WebContents): Electron.WindowOpenHandlerResponse {
   let host = '';
   let protocol = '';
   try {
@@ -431,13 +476,13 @@ function handleNewWindow(sourceId: string, url: string): Electron.WindowOpenHand
   const source = findSource(getConfig(), sourceId);
   // Third-party sign-in (Google, Apple, …) opens as a popup whose title shows the real host.
   // Anything else, including blank windows a page could fill with a fake form, never opens here.
-  if (isIdentityProvider(url)) return { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS };
+  if (isIdentityProvider(url)) return signInPopup(wc, url);
   if (!host) return { action: 'deny' };
   if (source && ownsUrl(source, url)) {
     tabs.get(sourceId)?.view?.webContents.loadURL(url).catch(() => {});
     return { action: 'deny' };
   }
-  if (protocol === 'https:' || protocol === 'http:') shell.openExternal(url);
+  if (protocol === 'https:' || protocol === 'http:') openExternalAfterGesture(wc, url);
   return { action: 'deny' };
 }
 
