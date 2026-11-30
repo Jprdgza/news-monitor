@@ -8,11 +8,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ipcMain, type WebContents } from 'electron';
-import dns from 'node:dns';
-import { isPublicHttpUrl, resolvesToPublicIps, type Config } from './configCore';
+import { isPublicHttpUrl, type Config } from './configCore';
 import { getConfig } from './config';
 import { log } from './log';
-import { readCappedBytes } from './netGuard';
+import { pinnedFetch, readCappedBytes } from './netGuard';
 
 export type Flavor = 'latte' | 'frappe' | 'macchiato' | 'mocha';
 
@@ -232,12 +231,11 @@ export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefin
     // Only the source's own frames may use this fetch, not ad or other third-party iframes (NM-05).
     const frameUrl = e.senderFrame?.url ?? '';
     if (!frameUrl || !ownsUrl(id, frameUrl)) return null;
-    // The host name must not lead to the Mac itself or the LAN (e.g. 127.0.0.1.nip.io).
-    // A DNS answer can still change between this check and the fetch; the frame check above is
-    // what keeps third-party pages from trying.
-    if (!(await resolvesToPublicIps(new URL(url).hostname, dns.promises.lookup as never))) return null;
+    // The host name must not lead to the Mac itself or the LAN (e.g. 127.0.0.1.nip.io), and the
+    // connection goes to exactly the addresses checked, so a rebinding DNS answer can't switch it
+    // (NM-29). No cookies, and a redirect comes back as a non-OK response, so it's refused.
     try {
-      const res = await e.sender.session.fetch(url, { signal: AbortSignal.timeout(15_000), credentials: 'omit', redirect: 'error' });
+      const res = await pinnedFetch({ userAgent: e.sender.session.getUserAgent() })(url, { signal: AbortSignal.timeout(15_000), credentials: 'omit', redirect: 'manual' });
       const type = res.headers.get('content-type') || '';
       if (!res.ok || !FETCH_TYPES.test(type)) {
         await res.body?.cancel().catch(() => {});

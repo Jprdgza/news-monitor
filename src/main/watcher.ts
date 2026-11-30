@@ -12,7 +12,7 @@ import { fetchRss } from './rss';
 import { assertPublicHost, redactUrl } from './netGuard';
 import { isDaytime, nextDelayMs } from './schedule';
 import { buildContext, findRelated, isTopSlot, sameEvent, scoreStory, type PageContext } from './scoring';
-import { prepareSession } from './sessions';
+import { isSourceBlocked, prepareSession } from './sessions';
 import { activeSources, extractionScript, isLiveUrl, ownsUrl, previewScript, findSource, type ExtractionResult, type RawHeadline, type SourceDef } from './sources';
 import { store, type Story } from './store';
 import { classify } from './topics';
@@ -71,6 +71,11 @@ export class Watcher extends EventEmitter {
       // 1. Read each front page (fall back to RSS if extraction looks broken).
       const pages: { source: SourceDef; headlines: RawHeadline[]; via: 'page' | 'rss' }[] = [];
       for (const source of activeSources(cfg)) {
+        // A custom source caught connecting to a private address is skipped until the settings change (NM-29).
+        if (isSourceBlocked(source.id)) {
+          warnings.push(`${source.short}: skipped, its site connected to a private address`);
+          continue;
+        }
         prepareSession(source.id);
         let result: ExtractionResult | null = null;
         try {

@@ -490,7 +490,7 @@ test('NM-23: only the source\'s own top-level page gets full screen or clipboard
   assert.equal(permissionAllowed({ permission: 'geolocation', isMainFrame: true, requestingUrl: 'https://www.nytimes.com/', source }), false);
   // Known video players embedded in the source's own page may go full screen; never the clipboard,
   // never on another site's page, never a look-alike host.
-  const embed = (requestingUrl, topUrl, permission = 'fullscreen') => permissionAllowed({ permission, isMainFrame: false, requestingUrl, topUrl, source });
+  const embed = (requestingUrl, topUrl, permission = 'fullscreen') => permissionAllowed({ permission, isMainFrame: false, requestingUrl, topUrl, directChildOfTop: true, source });
   assert.equal(embed('https://www.youtube.com/embed/abc', 'https://www.nytimes.com/2026/11/29/world/x.html'), true);
   assert.equal(embed('https://www.youtube-nocookie.com/embed/abc', 'https://www.nytimes.com/x'), true);
   assert.equal(embed('https://player.vimeo.com/video/1', 'https://www.nytimes.com/x'), true);
@@ -506,8 +506,9 @@ test('NM-23: only the source\'s own top-level page gets full screen or clipboard
 test('NM-23: site sessions use the helper for requests and checks, and page full screen shows the real host', () => {
   const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
   const sessions = read('sessions.ts');
-  assert.match(sessions, /setPermissionRequestHandler\([^]*?permissionAllowed\(/);
-  assert.match(sessions, /setPermissionCheckHandler\([^]*?permissionAllowed\(/);
+  assert.match(sessions, /const ask = \([^]*?=>\s*permissionAllowed\(/);
+  assert.match(sessions, /setPermissionRequestHandler\(\(wc, permission, cb, details\) => cb\(ask\(/);
+  assert.match(sessions, /setPermissionCheckHandler\(\(wc, permission, _origin, details\) => ask\(/);
   assert.doesNotMatch(sessions, /ALLOWED_PERMISSIONS/);
   const main = read('main.ts');
   assert.match(main, /'enter-html-full-screen', \(\) => showFullScreenNotice\(wc\)\)/);
@@ -517,6 +518,40 @@ test('NM-23: site sessions use the helper for requests and checks, and page full
   assert.doesNotMatch(readme, /macOS asks for your Mac password/i);
   assert.doesNotMatch(readme, /Enter it and click/i);
   assert.match(readme, /password request shown inside a web page[^.]*is always fake/i);
+});
+
+test('NM-30: a video player nested inside an ad is refused; a direct-child player on the source\'s page is allowed', () => {
+  const { permissionAllowed, VIDEO_EMBED_HOSTS } = dist('securityCore.js');
+  const source = { hosts: ['nytimes.com'] };
+  const top = 'https://www.nytimes.com/2026/11/29/world/x.html';
+  const ask = (requestingUrl, directChildOfTop, src = source) => permissionAllowed({ permission: 'fullscreen', isMainFrame: false, requestingUrl, topUrl: top, directChildOfTop, source: src });
+  assert.equal(ask('https://www.youtube.com/embed/abc', true), true, 'direct-child YouTube on own page');
+  assert.equal(ask('https://www.youtube.com/embed/abc', false), false, 'YouTube nested in an ad iframe');
+  assert.equal(ask('https://www.youtube.com/embed/abc', undefined), false, 'depth unknown');
+  // Hosts that run any customer's player scripts are off the default list.
+  for (const h of ['players.brightcove.net', 'jwplayer.com', 'jwplatform.com']) assert.ok(!VIDEO_EMBED_HOSTS.includes(h), h);
+  assert.equal(ask('https://players.brightcove.net/666/default_default/index.html', true), false, 'Brightcove without a pinned account');
+  assert.equal(ask('https://cdn.jwplayer.com/players/abc.html', true), false, 'JW Player without a pinned account');
+  // A source can pin its own publisher account by exact origin + path prefix.
+  const pinned = { hosts: ['nytimes.com'], videoEmbeds: ['https://players.brightcove.net/1234/'] };
+  assert.equal(ask('https://players.brightcove.net/1234/default_default/index.html?videoId=1', true, pinned), true, 'pinned account');
+  assert.equal(ask('https://players.brightcove.net/1234/default_default/index.html', false, pinned), false, 'pinned account, nested');
+  assert.equal(ask('https://players.brightcove.net/666/default_default/index.html', true, pinned), false, 'another account');
+  assert.equal(ask('https://players.brightcove.net/12345/x/index.html', true, pinned), false, 'account id prefix look-alike');
+  assert.equal(ask('https://players.brightcove.net/1234/../666/index.html', true, pinned), false, 'dot-dot out of the account');
+  assert.equal(ask('https://players.brightcove.net/1234%2f..%2f666/index.html', true, pinned), false, 'encoded slash');
+  assert.equal(ask('http://players.brightcove.net/1234/x/index.html', true, pinned), false, 'http');
+  assert.equal(ask('https://evil.players.brightcove.net/1234/x', true, pinned), false, 'subdomain');
+  // A prefix that is a whole host (no account path) never counts.
+  assert.equal(ask('https://players.brightcove.net/666/x', true, { hosts: ['nytimes.com'], videoEmbeds: ['https://players.brightcove.net/'] }), false, 'host-wide prefix');
+  assert.equal(permissionAllowed({ permission: 'clipboard-sanitized-write', isMainFrame: false, requestingUrl: 'https://players.brightcove.net/1234/x', topUrl: top, directChildOfTop: true, source: pinned }), false, 'never the clipboard');
+});
+
+test('NM-30: site sessions only grant the video exception to a direct child of the top page', () => {
+  const sessions = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'sessions.ts'), 'utf8');
+  assert.match(sessions, /directChildOfTop: !isMainFrame && permission === 'fullscreen' && directChildOfTop\(wc, requestingUrl\)/);
+  assert.match(sessions, /top\.frames\.some\(/);
+  assert.match(sessions, /!top\.framesInSubtree\.some\(/);
 });
 
 test('NM-22: trailing-dot local names are refused as custom sources and feeds', () => {
@@ -560,7 +595,8 @@ test('NM-22: assertPublicHost refuses wildcard-DNS names that resolve to the Mac
 test('NM-22: custom sources are DNS-checked before hidden checks and on every top-level page load', () => {
   const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
   assert.match(read('watcher.ts'), /if \(source\.custom\) await assertPublicHost\(source\.homeUrl\)/);
-  assert.match(read('sessions.ts'), /resourceType === 'mainFrame' && findSource\(getConfig\(\), id\)\?\.custom\) \{\s*assertPublicHost\(details\.url\)/);
+  assert.match(read('sessions.ts'), /const custom = !!findSource\(getConfig\(\), id\)\?\.custom;/);
+  assert.match(read('sessions.ts'), /resourceType === 'mainFrame' && custom\) \{\s*if \(blockedSources\.has\(id\)\) return callback\(\{ cancel: true \}\);\s*assertPublicHost\(details\.url, sessionLookup\(ses\)\)/);
 });
 
 const redirectingFetch = (routes) => {
@@ -613,7 +649,94 @@ test('NM-24: the RSS fallback fetches through the redirect checks, never ses.fet
   const rss = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'rss.ts'), 'utf8');
   assert.doesNotMatch(rss, /ses\.fetch\(/);
   assert.match(rss, /fetchFollowingSafely\(feed,/);
-  assert.match(rss, /useSessionCookies: false, credentials: 'omit', redirect: 'manual'/);
+  // One hop at a time on Node's own http(s), which has no access to the session's cookies (NM-29).
+  assert.match(rss, /fetch: pinnedFetch\(/);
+  assert.doesNotMatch(rss, /net\.request\(|session\.fetch\(/);
+});
+
+// ---------- NM-29: DNS rebinding ----------
+// A stub resolver that answers public the first time and 127.0.0.1 every time after.
+const rebindingLookup = () => {
+  const l = (host, opts, cb) => {
+    l.calls++;
+    cb(null, l.calls === 1 ? [{ address: '93.184.215.14', family: 4 }] : [{ address: '127.0.0.1', family: 4 }]);
+  };
+  l.calls = 0;
+  return l;
+};
+// A stand-in for https.request that records how the socket would resolve the host, then answers.
+const recordingRequest = (seen) => (url, opts) => {
+  const { EventEmitter } = require('node:events');
+  const { Readable } = require('node:stream');
+  const req = new EventEmitter();
+  req.end = () => {
+    opts.lookup(url.hostname, {}, (err, address, family) => seen.push({ address, family }));
+    opts.lookup(url.hostname, { all: true }, (err, addrs) => seen.push(...addrs));
+    const res = Readable.from([Buffer.from('<rss/>')]);
+    Object.assign(res, { statusCode: 200, headers: { 'content-type': 'application/rss+xml' } });
+    setImmediate(() => req.emit('response', res));
+  };
+  seen.opts = opts;
+  return req;
+};
+
+test('NM-29: the pinned fetch connects only to the address it checked and never resolves again', async () => {
+  const { pinnedFetch } = dist('netGuard.js');
+  const lookup = rebindingLookup();
+  const seen = [];
+  const res = await pinnedFetch({ lookup, request: recordingRequest(seen) })('https://rebind.example/feed', { redirect: 'manual', credentials: 'omit' });
+  assert.equal(await res.text(), '<rss/>');
+  assert.equal(lookup.calls, 1, 'resolved exactly once');
+  assert.deepEqual(seen.map((a) => a.address), ['93.184.215.14', '93.184.215.14'], 'socket uses the checked answer only');
+  assert.equal(seen.opts.agent, false, 'no pooled socket from another lookup');
+  assert.ok(!Object.keys(seen.opts.headers).some((h) => h.toLowerCase() === 'cookie'), 'no cookies');
+});
+
+test('NM-29: the pinned fetch refuses a private answer before connecting', async () => {
+  const { pinnedFetch } = dist('netGuard.js');
+  const https = require('node:https');
+  const to = (...ips) => (host, opts, cb) => cb(null, ips.map((address) => ({ address, family: address.includes(':') ? 6 : 4 })));
+  let requested = 0;
+  const request = () => {
+    requested++;
+    throw new Error('should not connect');
+  };
+  const init = { redirect: 'manual', credentials: 'omit' };
+  await assert.rejects(pinnedFetch({ lookup: to('127.0.0.1'), request })('https://rebind.example/feed', init), /rebind\.example: resolves to a private or local address/);
+  await assert.rejects(pinnedFetch({ lookup: to('93.184.215.14', '10.0.0.5'), request })('https://mixed.example/', init), /private/);
+  await assert.rejects(pinnedFetch({ lookup: to('::ffff:192.168.0.1'), request })('https://v6.example/', init), /private/);
+  await assert.rejects(pinnedFetch({ request })('https://127.0.0.1/feed', init), /not a public host/);
+  await assert.rejects(pinnedFetch({ request })('https://localhost./feed', init), /not a public host/);
+  assert.equal(requested, 0);
+  // With Node's real https.request: the refusal happens before any socket opens.
+  let hits = 0;
+  const srv = require('node:http').createServer((q, r) => { hits++; r.end('x'); }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.on('listening', r));
+  const port = srv.address().port;
+  await assert.rejects(pinnedFetch({ lookup: to('127.0.0.1'), request: https.request })(`https://rebind.example:${port}/`, init), /private/);
+  srv.close();
+  assert.equal(hits, 0);
+});
+
+test('NM-29: a custom source whose page connects to a private address is stopped', () => {
+  const { connectedToPrivateAddress } = dist('netGuard.js');
+  for (const ip of ['127.0.0.1', '10.0.0.5', '192.168.1.1', '169.254.169.254', '::1', '[::1]', 'fd00::1', '::ffff:127.0.0.1', '100.64.0.1']) {
+    assert.equal(connectedToPrivateAddress({ ip }), true, ip);
+  }
+  for (const d of [{ ip: '93.184.215.14' }, { ip: '2606:2800:21f:cb07:6820:80da:af6b:8b2c' }, {}, { ip: '' }]) {
+    assert.equal(connectedToPrivateAddress(d), false, JSON.stringify(d));
+  }
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  const sessions = read('sessions.ts');
+  assert.match(sessions, /ses\.resolveHost\(host\)/);
+  assert.match(sessions, /onHeadersReceived\([^]*?if \(custom && connectedToPrivateAddress\(d[^)]*\)\) \{\s*blockSource\(id, d\);\s*return cb\(\{ cancel: true \}\);/);
+  assert.match(sessions, /webContents\.fromId\(d\.webContentsId\)\?\.stop\(\)/);
+  assert.match(sessions, /refreshSessions\(\) \{\s*blockedSources\.clear\(\);/);
+  assert.match(read('watcher.ts'), /if \(isSourceBlocked\(source\.id\)\)/);
+  // The theme proxy also connects only to the addresses it checked, without the session's cookies.
+  const theme = read('theme.ts');
+  assert.match(theme, /pinnedFetch\(\{ userAgent: e\.sender\.session\.getUserAgent\(\) \}\)\(url,/);
+  assert.doesNotMatch(theme, /session\.fetch\(|resolvesToPublicIps/);
 });
 
 test('NM-25: the packaged app menu has no developer tools or reload, and every window turns dev tools off when packaged', () => {
@@ -648,6 +771,29 @@ test('NM-27: URLs in log lines keep only origin and path', () => {
   assert.match(read('log.ts'), /\$\{redactUrls\(msg\)\}/, 'the log writer redacts every line');
   assert.match(read('rss.ts'), /RSS \$\{redactUrl\(feed\)\} failed/);
   assert.match(read('watcher.ts'), /Preview failed for \$\{redactUrl\(s\.url\)\}/);
+});
+
+test('NM-31: log redaction drops tokens in URL paths and in any scheme, and keeps normal paths', () => {
+  const { redactUrl, redactUrls } = dist('netGuard.js');
+  const path1 = redactUrl('https://feeds.example/private/SECRET5/rss');
+  assert.doesNotMatch(path1, /SECRET5/);
+  assert.equal(path1, 'https://feeds.example/private/…/rss');
+  assert.doesNotMatch(redactUrls('feed wss://feeds.example/s?k=SECRET6 failed'), /SECRET6/);
+  assert.equal(redactUrls('feed wss://feeds.example/s?k=SECRET6 failed'), 'feed wss://feeds.example/s failed');
+  const line = redactUrls('failed: https://feeds.example/private/SECRET5/rss, wss://feeds.example/s?k=SECRET6.');
+  assert.doesNotMatch(line, /SECRET5|SECRET6/);
+  // Long, hex and base64-looking segments.
+  for (const tok of ['0123456789abcdef0123', 'dGhpc2lzYXRva2VuMQ', 'a1b2c3d4e5f6', 'abcdefghijklmnopq']) {
+    assert.doesNotMatch(redactUrl(`https://feeds.example/u/${tok}/rss`), new RegExp(tok), tok);
+  }
+  // Other schemes and opaque origins.
+  assert.doesNotMatch(redactUrls('ftp://user:pw@files.example/k/SECRET7x/feed'), /SECRET7x|pw/);
+  assert.equal(redactUrls('see file:///Users/someone/feed.xml'), 'see file:…');
+  // Normal paths stay readable.
+  for (const ok of ['https://feeds.example/section/world/rss', 'https://www.nytimes.com/2026/11/29/world/europe.html', 'https://feeds.example/rss.xml']) {
+    assert.equal(redactUrl(ok), ok, ok);
+  }
+  assert.equal(redactUrls('GET https://feeds.example/section/world/rss?x=1 ok'), 'GET https://feeds.example/section/world/rss ok');
 });
 
 test('NM-28: a chunked body over the cap is refused while streaming, never buffered whole', async () => {

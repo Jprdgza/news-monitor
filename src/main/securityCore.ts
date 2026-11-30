@@ -117,8 +117,11 @@ export const SITE_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscree
  * Video players that articles embed in an iframe and that may go full screen, on a source's own
  * page only. Their pages show the provider's player, not something an ad controls, and the native
  * strip still names the tab's real host. Every other iframe, ads included, is refused (NM-23).
+ * Hosts that serve players built by any customer (Brightcove, JW Player) run that customer's
+ * scripts, so they are not on this list; a source can pin its own account instead (`videoEmbeds`,
+ * NM-30).
  */
-export const VIDEO_EMBED_HOSTS = ['youtube.com', 'youtube-nocookie.com', 'vimeo.com', 'dailymotion.com', 'players.brightcove.net', 'jwplayer.com', 'jwplatform.com'];
+export const VIDEO_EMBED_HOSTS = ['youtube.com', 'youtube-nocookie.com', 'vimeo.com', 'dailymotion.com'];
 
 const httpsHost = (url: string) => {
   try {
@@ -131,15 +134,49 @@ const httpsHost = (url: string) => {
 const onHosts = (host: string, hosts: readonly string[]) => !!host && hosts.some((h) => host === h || host.endsWith('.' + h));
 
 /**
+ * Is `url` under one of these exact https origin + path prefixes, such as
+ * 'https://players.brightcove.net/<publisher account>/'? A prefix must end in '/' below the root,
+ * so it pins one account rather than the whole host (NM-30).
+ */
+function underPrefix(url: string, prefixes: readonly string[] | undefined): boolean {
+  if (!prefixes?.length) return false;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  return prefixes.some((p) => {
+    try {
+      const pre = new URL(p);
+      return pre.protocol === 'https:' && pre.pathname.length > 1 && pre.pathname.endsWith('/') && !pre.search && u.origin === pre.origin && u.pathname.startsWith(pre.pathname);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * May a site tab's frame use this permission (NM-23)? Full screen and sanitized clipboard writes
  * only, for the main frame on the source's own hosts. Besides that, full screen (never the
  * clipboard) for a known video player's iframe, when the tab's top page (`topUrl`) is the
- * source's own. Before, any frame, ads included, could take the window into macOS full screen and
- * hide the toolbar's real-host label.
+ * source's own and the player is a direct child of that page (`directChildOfTop`), not a frame
+ * inside an ad (NM-30). Before, any frame, ads included, could take the window into macOS full
+ * screen and hide the toolbar's real-host label.
  */
-export function permissionAllowed(o: { permission: string; isMainFrame: boolean; requestingUrl: string; topUrl?: string; source: { hosts: string[] } | undefined }): boolean {
+export function permissionAllowed(o: {
+  permission: string;
+  isMainFrame: boolean;
+  requestingUrl: string;
+  topUrl?: string;
+  directChildOfTop?: boolean;
+  source: { hosts: string[]; videoEmbeds?: string[] } | undefined;
+}): boolean {
   if (!SITE_PERMISSIONS.has(o.permission) || !o.source) return false;
   const host = httpsHost(o.requestingUrl);
   if (o.isMainFrame) return onHosts(host, o.source.hosts);
-  return o.permission === 'fullscreen' && onHosts(host, VIDEO_EMBED_HOSTS) && onHosts(httpsHost(o.topUrl ?? ''), o.source.hosts);
+  if (o.permission !== 'fullscreen' || o.directChildOfTop !== true) return false;
+  if (!onHosts(httpsHost(o.topUrl ?? ''), o.source.hosts)) return false;
+  return onHosts(host, VIDEO_EMBED_HOSTS) || underPrefix(o.requestingUrl, o.source.videoEmbeds);
 }

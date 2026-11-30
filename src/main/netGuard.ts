@@ -1,7 +1,12 @@
 // Network checks shared by everything that fetches or loads a URL chosen by config (custom
 // sources) or by a server (redirects). No Electron imports, so it can be unit-tested.
 import dns from 'node:dns';
-import { isPublicHttpUrl, resolvesToPublicIps } from './configCore';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { Readable } from 'node:stream';
+import zlib from 'node:zlib';
+import { isPublicHttpUrl, isPublicIp, resolvesToPublicIps } from './configCore';
 
 export type Lookup = (host: string, opts: { all: true; verbatim: true }) => Promise<{ address: string }[]>;
 
@@ -71,20 +76,131 @@ export async function fetchFollowingSafely(
   }
 }
 
-/** A URL fit for the log: origin and path only, never the query or fragment, which can hold tokens (NM-27). */
+type Address = { address: string; family: number };
+/** dns.lookup's callback form, the one Node's sockets use. A stub in tests. */
+export type CallbackLookup = (host: string, opts: { all: true; verbatim: true }, cb: (err: Error | null, addrs: Address[]) => void) => void;
+
+/**
+ * Resolve `host` once and refuse unless every address is public (NM-29). The caller then connects
+ * to exactly these addresses, so a DNS answer that changes after the check (rebinding) is never used.
+ */
+export function resolvePublic(host: string, lookup: CallbackLookup = dns.lookup as never): Promise<Address[]> {
+  return new Promise((resolve, reject) =>
+    lookup(host, { all: true, verbatim: true }, (err, addrs) => {
+      if (err || !addrs?.length) return reject(new Error(`${host}: does not resolve`));
+      if (!addrs.every((a) => isPublicIp(a.address))) return reject(new Error(`${host}: resolves to a private or local address`));
+      resolve(addrs);
+    })
+  );
+}
+
+/** A socket lookup that only ever answers with addresses already checked, and never resolves again. */
+export function pinnedLookup(addrs: Address[]): net.LookupFunction {
+  return ((_host: string, opts: { all?: boolean }, cb: (...a: unknown[]) => void) => {
+    if (typeof opts === 'function') [cb, opts] = [opts, {}];
+    if (opts?.all) cb(null, addrs);
+    else cb(null, addrs[0].address, addrs[0].family);
+  }) as never;
+}
+
+const NULL_BODY = new Set([101, 204, 205, 304]);
+const DECODERS: Partial<Record<string, () => NodeJS.ReadWriteStream>> = {
+  gzip: () => zlib.createGunzip(),
+  'x-gzip': () => zlib.createGunzip(),
+  deflate: () => zlib.createInflate(),
+  br: () => zlib.createBrotliDecompress(),
+};
+
+/**
+ * fetch() for one hop without cookies, that hands back a redirect as a 3xx response instead of
+ * following it, and connects only to the addresses it checked (NM-29). Before, the check used
+ * Node's resolver while the request resolved the name again on its own, so a rebinding DNS server
+ * could answer public for the check and 127.0.0.1 for the connection. Neither feeds nor the theme
+ * proxy need session cookies, so this uses Node's own http(s) with a pinned lookup.
+ * `lookup` and `request` are stubs in tests.
+ */
+export function pinnedFetch(o: { userAgent?: string; lookup?: CallbackLookup; request?: typeof https.request } = {}): FetchLike {
+  return async (url, init) => {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`${u.protocol} not allowed`);
+    const host = u.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!isPublicHttpUrl(url)) throw new Error(`${host}: not a public host`);
+    const family = net.isIP(host);
+    const addrs = family ? [{ address: host, family }] : await resolvePublic(host, o.lookup);
+    if (!addrs.every((a) => isPublicIp(a.address))) throw new Error(`${host}: not a public address`);
+    if (init.signal?.aborted) throw new Error('timed out');
+    const request = o.request ?? (u.protocol === 'https:' ? https.request : (http.request as never));
+    return new Promise<Response>((resolve, reject) => {
+      const req = request(u, {
+        method: 'GET',
+        agent: false,
+        lookup: pinnedLookup(addrs),
+        signal: init.signal,
+        headers: {
+          accept: '*/*',
+          'accept-encoding': 'gzip, deflate, br',
+          ...(o.userAgent ? { 'user-agent': o.userAgent } : {}),
+        },
+      });
+      req.on('response', (res) => {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) for (const x of ([] as string[]).concat(v)) headers.append(k, x);
+        const status = res.statusCode ?? 0;
+        if (NULL_BODY.has(status) || (status >= 300 && status < 400)) {
+          res.resume();
+          return resolve(new Response(null, { status, headers }));
+        }
+        const decode = DECODERS[String(res.headers['content-encoding'] ?? '').trim().toLowerCase()];
+        const stream = decode ? res.pipe(decode()) : res;
+        if (decode) {
+          res.on('error', (e) => (stream as unknown as Readable).destroy(e));
+          headers.delete('content-encoding');
+          headers.delete('content-length');
+        }
+        resolve(new Response(Readable.toWeb(stream as Readable) as ReadableStream<Uint8Array>, { status, headers }));
+      });
+      req.on('error', (e) => reject(init.signal?.aborted ? new Error('timed out') : e));
+      req.end();
+    });
+  };
+}
+
+/**
+ * Did this response come from a private or local address (NM-29)? Chromium reports the address it
+ * actually connected to in webRequest details as `ip`, so a page whose name passed the DNS check and
+ * then rebound to 127.0.0.1 or the LAN is caught before its body arrives. No `ip` (served from the
+ * cache or a service worker) doesn't count.
+ */
+export function connectedToPrivateAddress(d: { ip?: string }): boolean {
+  return typeof d.ip === 'string' && d.ip !== '' && !isPublicIp(d.ip);
+}
+
+/**
+ * Does this path segment look like a token rather than a word (NM-31)? Long segments, and
+ * segments of 6+ characters that mix letters and digits ("SECRET5", "a1b2c3d4", a base64 or hex
+ * id). Words, numbers and dates ("section", "world", "2026", "rss.xml") stay readable.
+ */
+const tokenLike = (seg: string) =>
+  seg.length >= 16 || (/^[A-Za-z0-9_-]{12,}$/.test(seg) && /\d/.test(seg)) || (seg.length >= 6 && /[A-Za-z]/.test(seg) && /\d/.test(seg));
+
+/**
+ * A URL fit for the log: origin and path only, never the query or fragment (NM-27), with any path
+ * segment that looks like a token replaced by "…" (NM-31). URLs with no origin (file:, data:,
+ * custom schemes) keep only the scheme.
+ */
 export function redactUrl(u: string): string {
   try {
     const url = new URL(u);
     if (url.origin === 'null') return `${url.protocol}…`;
-    return url.origin + url.pathname;
+    return url.origin + url.pathname.split('/').map((seg) => (tokenLike(seg) ? '…' : seg)).join('/');
   } catch {
     return '<invalid url>';
   }
 }
 
-/** Redact every http(s) URL inside a message, such as an error that quotes the URL it failed on. */
+/** Redact every URL inside a message, any scheme (https, wss, ftp, …), such as an error that quotes the URL it failed on. */
 export function redactUrls(text: string): string {
-  return text.replace(/\bhttps?:\/\/[^\s'"<>`]+/gi, (m) => {
+  return text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"<>`]+/gi, (m) => {
     const trail = /[),.;:!?\]]+$/.exec(m)?.[0] ?? '';
     return redactUrl(m.slice(0, m.length - trail.length)) + trail;
   });

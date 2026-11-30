@@ -38,6 +38,11 @@ export interface SourceDef extends ExtractOptions {
   /** Brand-ish color for the source chip. */
   color: string;
   custom?: boolean;
+  /**
+   * Extra video players this source embeds that may go full screen, as exact https origin + path
+   * prefixes that pin the publisher's own account, e.g. 'https://players.brightcove.net/<account id>/'.
+   */
+  videoEmbeds?: string[];
 }
 
 /** One headline as it appears on a front page. */

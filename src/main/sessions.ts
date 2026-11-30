@@ -3,14 +3,14 @@
 //
 // Ad blocking uses Ghostery's engine with the EasyList + EasyPrivacy based "ads and tracking"
 // lists. The compiled engine is cached on disk and refreshed weekly.
-import { app, ipcMain, session, type Session, type WebContents } from 'electron';
+import { app, ipcMain, session, webContents, type Session, type WebContents } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ElectronBlocker } from '@ghostery/adblocker-electron';
 import { guardCosmeticRequest, NO_REMOTE_RESOURCES } from './adblockGuard';
 import { getConfig } from './config';
 import { log } from './log';
-import { assertPublicHost } from './netGuard';
+import { assertPublicHost, connectedToPrivateAddress, type Lookup } from './netGuard';
 import { downloadAllowed, permissionAllowed } from './securityCore';
 import { findSource, partitionFor } from './sources';
 import { THEME_PRELOAD } from './theme';
@@ -63,12 +63,36 @@ export function initBlocker(): Promise<void> {
   return (blockerLoading ??= loadBlocker());
 }
 
+/**
+ * Custom sources whose pages connected to a private or local address (NM-29). They are skipped
+ * until the settings change.
+ */
+const blockedSources = new Set<string>();
+export const isSourceBlocked = (id: string) => blockedSources.has(id);
+
+/** Resolve with the session's own resolver, which shares Chromium's host cache with the load that follows. */
+const sessionLookup = (ses: Session): Lookup => (host) => ses.resolveHost(host).then((r) => r.endpoints);
+
+function blockSource(id: string, d: { url: string; webContentsId?: number }) {
+  if (d.webContentsId !== undefined) webContents.fromId(d.webContentsId)?.stop();
+  if (blockedSources.has(id)) return;
+  blockedSources.add(id);
+  let host = '';
+  try {
+    host = new URL(d.url).hostname;
+  } catch {
+    /* ignore */
+  }
+  log.warn(`Blocked ${host || 'a page'}: connected to a private address. Skipping custom source ${id} until the settings change`);
+}
+
 const HEAVY_TYPES = new Set(['image', 'imageset', 'media', 'font', 'object']);
 
 function attach(ses: Session, id: string) {
   const blockAds = getConfig().efficiency.blockAds && !!blocker;
   const images = getConfig().efficiency.loadImagesInChecks;
   const entry = prepared.get(id) ?? {};
+  const custom = !!findSource(getConfig(), id)?.custom;
 
   // Electron allows one listener per webRequest event, so one handler does both jobs.
   ses.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
@@ -80,9 +104,11 @@ function attach(ses: Session, id: string) {
       callback({});
     };
     // A custom source's pages (tab and hidden checks, redirects included) load only from hosts that
-    // resolve to public addresses, checked again on every top-level load (NM-22).
-    if (details.resourceType === 'mainFrame' && findSource(getConfig(), id)?.custom) {
-      assertPublicHost(details.url).then(go, (err) => {
+    // resolve to public addresses, checked again on every top-level load (NM-22) with the session's
+    // own resolver (NM-29). A source caught connecting to a private address loads nothing more.
+    if (details.resourceType === 'mainFrame' && custom) {
+      if (blockedSources.has(id)) return callback({ cancel: true });
+      assertPublicHost(details.url, sessionLookup(ses)).then(go, (err) => {
         log.info(`Blocked a page load for custom source ${id}: ${err instanceof Error ? err.message : 'not a public host'}`);
         callback({ cancel: true });
       });
@@ -90,8 +116,19 @@ function attach(ses: Session, id: string) {
     }
     go();
   });
-  if (blockAds) ses.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => blocker!.onHeadersReceived(d, cb));
-  else ses.webRequest.onHeadersReceived(null);
+  // A name can still rebind between the check and Chromium's own lookup, so a custom source's
+  // response from a private or local address is cancelled before its body arrives, and the tab or
+  // check is stopped (NM-29). Electron allows one listener here too, so the ad blocker shares it.
+  if (blockAds || custom) {
+    ses.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => {
+      if (custom && connectedToPrivateAddress(d as { ip?: string })) {
+        blockSource(id, d);
+        return cb({ cancel: true });
+      }
+      if (blockAds) return blocker!.onHeadersReceived(d, cb);
+      cb({});
+    });
+  } else ses.webRequest.onHeadersReceived(null);
 
   if (blockAds && !entry.preloadId) {
     entry.preloadId = ses.registerPreloadScript({ type: 'frame', filePath: require.resolve('@ghostery/adblocker-electron-preload') });
@@ -100,6 +137,29 @@ function attach(ses: Session, id: string) {
     entry.preloadId = undefined;
   }
   prepared.set(id, entry);
+}
+
+const originOf = (url: string) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+};
+
+/**
+ * Is the frame that asked (known only by its URL) a direct child of the tab's top page (NM-30)?
+ * Permission details don't name the frame, so: some direct child has that origin, and no frame
+ * deeper down does. A player inside an ad iframe, or the same player in both places, is refused.
+ */
+function directChildOfTop(wc: WebContents | null, requestingUrl: string): boolean {
+  if (!wc || wc.isDestroyed()) return false;
+  const origin = originOf(requestingUrl);
+  if (!origin || origin === 'null') return false;
+  const top = wc.mainFrame;
+  const direct = new Set(top.frames.map((f) => f.frameTreeNodeId));
+  if (!top.frames.some((f) => originOf(f.url) === origin)) return false;
+  return !top.framesInSubtree.some((f) => f.frameTreeNodeId !== top.frameTreeNodeId && !direct.has(f.frameTreeNodeId) && originOf(f.url) === origin);
 }
 
 /** Set up (or refresh) the session for a source. Safe to call repeatedly. */
@@ -111,14 +171,20 @@ export function prepareSession(id: string): Session {
     // News sites never need the camera, location or notification permission here. Full screen and
     // clipboard writes only for the source's own top-level page, never an ad iframe (NM-23).
     const source = () => findSource(getConfig(), id);
-    // Known video players embedded in the source's own pages may go full screen too.
+    // Known video players embedded in the source's own pages may go full screen too, when the
+    // player is a direct child of the page and not nested inside an ad (NM-30).
     const topUrl = (wc: WebContents | null) => (wc && !wc.isDestroyed() ? wc.getURL() : '');
-    ses.setPermissionRequestHandler((wc, permission, cb, details) =>
-      cb(permissionAllowed({ permission, isMainFrame: details.isMainFrame, requestingUrl: details.requestingUrl ?? '', topUrl: topUrl(wc), source: source() }))
-    );
-    ses.setPermissionCheckHandler((wc, permission, _origin, details) =>
-      permissionAllowed({ permission, isMainFrame: details.isMainFrame, requestingUrl: details.requestingUrl ?? '', topUrl: topUrl(wc), source: source() })
-    );
+    const ask = (wc: WebContents | null, permission: string, isMainFrame: boolean, requestingUrl: string) =>
+      permissionAllowed({
+        permission,
+        isMainFrame,
+        requestingUrl,
+        topUrl: topUrl(wc),
+        directChildOfTop: !isMainFrame && permission === 'fullscreen' && directChildOfTop(wc, requestingUrl),
+        source: source(),
+      });
+    ses.setPermissionRequestHandler((wc, permission, cb, details) => cb(ask(wc, permission, details.isMainFrame, details.requestingUrl ?? '')));
+    ses.setPermissionCheckHandler((wc, permission, _origin, details) => ask(wc, permission, details.isMainFrame, details.requestingUrl ?? ''));
     // Downloads only from a visible tab, right after a click there (NM-19). Without this, Electron
     // shows a Save dialog for any download, even one an ad starts in a hidden check window.
     ses.on('will-download', (e, item, wc) => {
@@ -142,5 +208,6 @@ export function prepareSession(id: string): Session {
 
 /** Re-apply blocking settings to every prepared session (after the config changes). */
 export function refreshSessions() {
+  blockedSources.clear();
   for (const id of prepared.keys()) attach(session.fromPartition(partitionFor(id)), id);
 }
