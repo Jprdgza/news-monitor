@@ -54,9 +54,9 @@ export async function runInHiddenPage<T>(
       if (!win.webContents.getURL() && loadError) throw loadError;
       await wait(settleMs);
       // Nudge lazy-loaded sections into existence, then go back to the top.
-      await win.webContents.executeJavaScript('window.scrollTo(0, 2500)');
+      await win.webContents.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD, [{ code: 'window.scrollTo(0, 2500); 0' }]);
       await wait(800);
-      await win.webContents.executeJavaScript('window.scrollTo(0, 0)');
+      await win.webContents.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD, [{ code: 'window.scrollTo(0, 0); 0' }]);
       await wait(300);
       // Isolated world: the page shares its DOM with the script but can't tamper with its globals.
       return (await win.webContents.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD, [{ code: script }])) as T;

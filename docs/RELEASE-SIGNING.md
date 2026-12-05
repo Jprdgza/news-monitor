@@ -6,24 +6,27 @@ this repo and is never committed.
 
 ## One-time setup
 
-1. Make the key and put it straight into your Keychain. The first command prints the private key once, as
-   one line of text. Copy it, run the second command, and paste it at the prompt (`security` asks for it
-   because `-w` is last).
+1. Make the key and put it straight into your Keychain, in one step:
 
    ```sh
-   node -e "const c=require('crypto');console.log(c.generateKeyPairSync('ed25519').privateKey.export({type:'pkcs8',format:'der'}).toString('base64'))"
-   security add-generic-password -a "$USER" -s news-monitor-update-signing-key -T "" -w
-   clear
+   node scripts/make-signing-key.js
    ```
 
-   `-T ""` trusts no program, so every later read of the key shows a Keychain prompt you have to allow.
-   Don't use `-T /usr/bin/security`: that lets any program running as you read the key silently by
-   calling `security find-generic-password -w`, and sign a fake update with it.
+   The script generates the key and hands it to `security -i` on standard input, so the private key never
+   appears on the screen, in the clipboard, in a file or in a command-line argument (which other programs
+   can read with `ps`). It refuses to overwrite an existing item, and it prints only the public key.
+   To try it first, use a throwaway name (`--name nm-signing-test`), then delete that item with
+   `security delete-generic-password -a "$USER" -s nm-signing-test`.
+
+   The item is added with `-T ""`, which trusts no program, so every later read of the key shows a Keychain
+   prompt you have to allow. Check this once in Keychain Access (the item's Access Control tab lists no
+   allowed apps). Don't use `-T /usr/bin/security`: that lets any program running as you read the key
+   silently by calling `security find-generic-password -w`, and sign a fake update with it.
 
 2. Back the key up somewhere only you can reach, such as your password manager, under the same name.
    If it's lost, the app can't verify new updates and everyone has to install the next version by hand.
 
-3. Put the public key into the app:
+3. Put the public key into the app. The script above printed it; to print it again later:
 
    ```sh
    security find-generic-password -a "$USER" -s news-monitor-update-signing-key -w | node scripts/sign-release.js --public-key

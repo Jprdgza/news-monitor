@@ -1,4 +1,4 @@
-// Limits what the ad blocker may do in a page (pure, unit-tested). See NM-06 and NM-11 in REPORT.md.
+// Limits what the ad blocker may do in a page (pure, unit-tested). Security review findings NM-06 and NM-11.
 //
 // The blocker's filter lists and resources.json are downloaded from GitHub at run time. Its
 // stock IPC handler would run "scriptlets" from those files as JavaScript in the page's main world

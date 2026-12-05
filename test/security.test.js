@@ -1,4 +1,4 @@
-// Regression tests for the security review findings (NM-xx ids match REPORT.md).
+// Regression tests for the security review findings (NM-xx ids).
 // Pure modules only (no Electron needed). Run: npm test
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -191,19 +191,20 @@ test('NM-11: only the top frame gets cosmetic filters, for its own URL', () => {
 });
 
 // ---------- NM-08: links to the default browser need a click ----------
-test('NM-08: a page can only open its link in the browser right after a click, once per click', () => {
-  const { ExternalOpenGate, GESTURE_INPUT_TYPES } = dist('securityCore.js');
-  const gate = new ExternalOpenGate(2000);
-  assert.equal(gate.allow(7, 1000), false, 'no click yet: an ad timer can\'t open anything');
-  gate.noteGesture(7, 10_000);
-  assert.equal(gate.allow(8, 10_100), false, 'a click in another page doesn\'t count');
-  assert.equal(gate.allow(7, 10_500), true);
-  assert.equal(gate.allow(7, 10_600), false, 'one click opens one link, not a burst');
-  gate.noteGesture(7, 20_000);
-  assert.equal(gate.allow(7, 22_500), false, 'too long after the click');
-  gate.noteGesture(7, 30_000);
+test('NM-08: a page can only open its link in the browser right after a click on it, once per click', () => {
+  const { LinkGate, GESTURE_INPUT_TYPES } = dist('securityCore.js');
+  const gate = new LinkGate(2000);
+  const u = 'https://other.example/story';
+  assert.equal(gate.allowUrl(7, u, 1000), false, 'no click yet: an ad timer can\'t open anything');
+  gate.noteLink(7, u, true, 10_000);
+  assert.equal(gate.allowUrl(8, u, 10_100), false, 'a click in another page doesn\'t count');
+  assert.equal(gate.allowUrl(7, u, 10_500), true);
+  assert.equal(gate.allowUrl(7, u, 10_600), false, 'one click opens one link, not a burst');
+  gate.noteLink(7, u, true, 20_000);
+  assert.equal(gate.allowUrl(7, u, 22_500), false, 'too long after the click');
+  gate.noteLink(7, u, true, 30_000);
   gate.forget(7);
-  assert.equal(gate.allow(7, 30_100), false);
+  assert.equal(gate.allowUrl(7, u, 30_100), false);
   assert.ok(GESTURE_INPUT_TYPES.has('mouseDown') && !GESTURE_INPUT_TYPES.has('mouseMove'));
 });
 
@@ -253,6 +254,20 @@ test('NM-12: Electron is at least 45.4.1 (Chromium 156.0.8078.100 security backp
   };
   assert.ok(atLeast(pkg.devDependencies.electron, '45.4.1'), pkg.devDependencies.electron);
   assert.ok(atLeast(lock.packages['node_modules/electron'].version, '45.4.1'), lock.packages['node_modules/electron'].version);
+});
+
+// ---------- NM-35: Electron pinned to the newest 45.x ----------
+// Raise this floor to the newest Electron 45.x before every release.
+test('NM-35: Electron is at least 45.6.1 and pinned to an exact version', () => {
+  const pkg = require(path.join(__dirname, '..', 'package.json'));
+  const lock = require(path.join(__dirname, '..', 'package-lock.json'));
+  const spec = pkg.devDependencies.electron;
+  assert.match(spec, /^\d+\.\d+\.\d+$/, `electron must be an exact version, not a range: ${spec}`);
+  const v = lock.packages['node_modules/electron'].version;
+  assert.equal(v, spec, 'lockfile matches package.json');
+  const [a, b, c] = v.split('.').map(Number);
+  assert.equal(a, 45, 'still on the 45 line');
+  assert.ok(b > 6 || (b === 6 && c >= 1), v);
 });
 
 // ---------- NM-13: fuses ----------
@@ -323,7 +338,55 @@ test('NM-18: no build package is on a minimatch version hit by GHSA-g3hv-75wg-m2
   assert.deepEqual(bad, []);
   // Overrides are scoped to the vulnerable majors, so packages that need minimatch 3 or 5 keep them.
   const { overrides } = require(path.join(__dirname, '..', 'package.json'));
-  assert.deepEqual(Object.keys(overrides).sort(), ['minimatch@^10.0.0', 'minimatch@^9.0.0']);
+  for (const k of ['minimatch@^9.0.0', 'minimatch@^10.0.0']) assert.ok(k in overrides, k);
+  assert.ok(!('minimatch' in overrides), 'no unscoped minimatch override');
+});
+
+// ---------- NM-36: build toolchain audit ----------
+test('NM-36: the lockfile has no tar, cross-spawn, glob, rimraf or minimatch on a vulnerable version', () => {
+  const lock = require(path.join(__dirname, '..', 'package-lock.json'));
+  const ver = (v) => v.split('.').map(Number);
+  const below = (v, min) => {
+    const a = ver(v), b = ver(min);
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+    return false;
+  };
+  // Per package: is this version hit by an advisory npm audit reported on 2026-12-04?
+  const vulnerable = {
+    tar: (v) => below(v, '8.0.2'),
+    'cross-spawn': (v) => ver(v)[0] === 7 && below(v, '7.1.1'),
+    glob: (v) => below(v, '14.0.6'),
+    rimraf: (v) => (ver(v)[0] >= 2 && below(v, '3.0.3')) || (ver(v)[0] >= 4 && below(v, '6.1.4')),
+    minimatch: (v) => ver(v)[0] === 11 && below(v, '11.0.10'),
+    '@electron/asar': (v) => below(v, '4.3.2'),
+  };
+  const bad = [];
+  for (const [where, info] of Object.entries(lock.packages)) {
+    const name = where.split('node_modules/').pop();
+    if (vulnerable[name] && vulnerable[name](info.version)) bad.push(`${where}@${info.version}`);
+  }
+  assert.deepEqual(bad, []);
+  // Overrides are keyed by the vulnerable range only, so nothing else is pulled up a major.
+  const { overrides } = require(path.join(__dirname, '..', 'package.json'));
+  for (const k of Object.keys(overrides)) assert.match(k, /@\^\d+\.\d+\.\d+$/, `override ${k} is range-keyed`);
+});
+
+test('NM-36: npm audit of the lockfile finds nothing at moderate or above (skipped offline)', (t) => {
+  const { spawnSync } = require('node:child_process');
+  const r = spawnSync('npm', ['audit', '--package-lock-only', '--audit-level=moderate', '--json'], {
+    cwd: path.join(__dirname, '..'),
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  let report;
+  try {
+    report = JSON.parse(r.stdout);
+  } catch {
+    return t.skip('npm audit gave no report (offline?)');
+  }
+  if (report.error || !report.metadata) return t.skip(`npm audit unavailable: ${report.error?.code ?? 'no metadata'}`);
+  const v = report.metadata.vulnerabilities;
+  assert.equal(v.moderate + v.high + v.critical, 0, JSON.stringify(v));
 });
 
 // NM-07: update signatures. The key pair here is made fresh for the test and thrown away.
@@ -418,22 +481,214 @@ test('NM-19: every site session and the default session handle will-download', (
 
 // ---------- NM-20: sign-in popups need a click ----------
 test('NM-20: a sign-in popup opens only right after a click, and only for a listed provider', () => {
-  const { ExternalOpenGate, identityPopupAllowed } = dist('securityCore.js');
-  const { isIdentityProvider } = (() => {
-    // security.js needs Electron; the host list is mirrored in a pure check here.
-    const hosts = ['accounts.google.com', 'appleid.apple.com'];
-    return { isIdentityProvider: (u) => hosts.includes(new URL(u).hostname) };
-  })();
-  const gate = new ExternalOpenGate(2000);
+  const { LinkGate, identityPopupAllowed } = dist('securityCore.js');
+  const isIdentityProvider = (u) => ['accounts.google.com', 'appleid.apple.com'].includes(new URL(u).hostname);
+  const gate = new LinkGate(2000);
   const g = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x';
-  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, 1000), false, 'an ad timer can\'t pop up a consent screen');
-  gate.noteGesture(3, 5000);
-  assert.equal(identityPopupAllowed(isIdentityProvider('https://attacker.example/'), gate, 3, 5100), false);
-  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, 5200), true, 'a non-provider URL didn\'t use up the click');
-  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, 5300), false, 'one click, one popup');
+  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, g, 1000), false, 'an ad timer can\'t pop up a consent screen');
+  gate.noteLink(3, g, true, 5000);
+  const evil = 'https://attacker.example/';
+  assert.equal(identityPopupAllowed(isIdentityProvider(evil), gate, 3, evil, 5100), false);
+  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, g, 5200), true, 'a non-provider URL didn\'t use up the click');
+  assert.equal(identityPopupAllowed(isIdentityProvider(g), gate, 3, g, 5300), false, 'one click, one popup');
   const main = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.ts'), 'utf8');
   assert.doesNotMatch(main, /isIdentityProvider\(url\)\) return \{ action: 'allow'/, 'no open handler allows a sign-in popup without the click check');
   assert.equal((main.match(/return signInPopup\(/g) || []).length, 2, 'both open handlers go through signInPopup');
+});
+
+// ---------- NM-32: the link gate ----------
+test('NM-32: a click anywhere in the tab is not enough; only the top page\'s report of that exact link opens it', () => {
+  const { LinkGate, GESTURE_INPUT_TYPES } = dist('securityCore.js');
+  const gate = new LinkGate(2000);
+  const ad = 'https://phish.example/login';
+  // A recorded tab gesture (click, Space to scroll) without a matching link report allows nothing.
+  gate.noteClick(1, 1000);
+  assert.equal(gate.allowUrl(1, ad, 1100), false, 'tab click, no link report');
+  assert.equal(gate.allowProviderPopup(1, 'https://accounts.google.com/o/oauth2/auth', 1100), false, 'tab click opens no sign-in popup');
+  // A report from a non-main frame (an ad iframe) is ignored.
+  gate.noteLink(1, ad, false, 2000);
+  assert.equal(gate.allowUrl(1, ad, 2100), false, 'report from an iframe');
+  // The matching URL is allowed once; a different URL in the same window is refused.
+  const link = 'https://www.example.com/article?id=1';
+  gate.noteLink(1, link, true, 3000);
+  assert.equal(gate.allowUrl(1, ad, 3100), false, 'another URL in the same 2 s');
+  assert.equal(gate.allowUrl(1, 'https://WWW.example.com/article?id=1', 3200), true, 'same link after new URL().href');
+  assert.equal(gate.allowUrl(1, link, 3300), false, 'used once');
+  // Keyboard: Space and arrow keys never allow anything; only the preload's Enter-on-link report counts.
+  for (const t of ['rawKeyDown', 'keyDown', 'char', 'keyUp']) assert.ok(!GESTURE_INPUT_TYPES.has(t), t);
+  // A click inside the provider's own button frame allows one popup to that provider only.
+  gate.noteProviderClick(1, 'accounts.google.com', 4000);
+  assert.equal(gate.allowProviderPopup(1, 'https://appleid.apple.com/auth', 4100), false, 'another provider');
+  assert.equal(gate.allowProviderPopup(1, 'https://accounts.google.com/o/oauth2/auth?x=1', 4200), true);
+  assert.equal(gate.allowProviderPopup(1, 'https://accounts.google.com/o/oauth2/auth?x=1', 4300), false, 'once');
+  // The confirmation fallback needs a real click and is used once.
+  gate.noteClick(2, 5000);
+  assert.equal(gate.recentClick(2, 5100), true);
+  assert.equal(gate.recentClick(2, 5200), false);
+});
+
+test('NM-32: link reports come only from the tab\'s own top-level page, and every opener uses the gate', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  const main = read('main.ts');
+  const pre = read('linkPreload.ts');
+  assert.match(pre, /window\.top === window/);
+  assert.match(pre, /e\.isTrusted/);
+  assert.match(pre, /addEventListener\('click', onClick, true\)/);
+  assert.match(pre, /e\.key !== 'Enter'/);
+  const clicked = main.slice(main.indexOf("ipcMain.on('nm-link:clicked'"), main.indexOf("ipcMain.on('nm-link:frame-click'"));
+  assert.match(clicked, /frame\.frameTreeNodeId === e\.sender\.mainFrame\.frameTreeNodeId/);
+  assert.match(clicked, /ownsUrl\(source, frame\.url\)/);
+  const frameClick = main.slice(main.indexOf("ipcMain.on('nm-link:frame-click'"));
+  assert.match(frameClick, /isIdentityProvider\(frame\.url\)/);
+  assert.match(main, /setDownloadGesture\(\(wc, url\) => linkGate\.allowUrl\(wc\.id, url, Date\.now\(\)\)\)/);
+  assert.match(main, /if \(linkGate\.allowUrl\(wc\.id, url, Date\.now\(\)\)\) \{\s*void shell\.openExternal\(url\)/);
+  assert.match(main, /defaultId: 0,\s*cancelId: 0/);
+  assert.doesNotMatch(main, /ExternalOpenGate|noteGesture/);
+  const sessions = read('sessions.ts');
+  assert.match(sessions, /registerPreloadScript\(\{ type: 'frame', filePath: path\.join\(__dirname, 'linkPreload\.js'\) \}\)/);
+  assert.match(sessions, /downloadGesture\(wc, linkUrl\)/);
+});
+
+// ---------- NM-33: popups and tabs pinned to their hosts ----------
+test('NM-33: sign-in popups stay on the provider and the source; tabs stay on their source', () => {
+  const { navigationAllowed, isIdentityProvider } = dist('securityCore.js');
+  const nyt = ['nytimes.com', 'nyt.com'];
+  const popup = (url) => navigationAllowed({ url, kind: 'popup', sourceHosts: nyt });
+  const tab = (url) => navigationAllowed({ url, kind: 'tab', sourceHosts: nyt });
+  assert.equal(popup('https://phish.example/login'), false, 'popup navigation to a non-provider host');
+  assert.equal(popup('https://accounts.google.com/signin/v2/challenge'), true);
+  assert.equal(popup('https://accounts.youtube.com/accounts/SetSID'), true, 'a step of Google\'s own flow');
+  assert.equal(popup('https://myaccount.nytimes.com/auth/google-callback?code=x'), true, 'OAuth return to the source');
+  assert.equal(popup('http://www.nytimes.com/'), false, 'plain http in a sign-in window');
+  assert.equal(popup('https://www.facebook.com/some.scam.page'), false, 'any Facebook page is not sign-in');
+  assert.equal(popup('https://www.facebook.com/v19.0/dialog/oauth?client_id=1'), true);
+  assert.equal(popup('https://m.facebook.com/login.php'), true);
+  assert.equal(popup('file:///etc/passwd'), false);
+  assert.equal(tab('https://www.nytimes.com/2026/12/04/world/x.html'), true);
+  assert.equal(tab('https://cooking.nytimes.com/'), true);
+  assert.equal(tab('https://evil.example/'), false, 'tab navigation off-site');
+  assert.equal(tab('https://nytimes.com.evil.example/'), false, 'look-alike host');
+  assert.equal(tab('https://accounts.google.com/o/oauth2/v2/auth'), true, 'publisher sign-in through Google in the tab');
+  assert.equal(isIdentityProvider('https://www.facebook.com/groups/x'), false);
+  assert.equal(isIdentityProvider('https://www.facebook.com/dialog/oauth?x=1'), true);
+  assert.equal(isIdentityProvider('https://accounts.google.com/x'), true);
+  assert.equal(isIdentityProvider('http://accounts.google.com/x'), false);
+});
+
+test('NM-33: popups close and tabs refuse off-site navigations and redirects', () => {
+  const main = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.ts'), 'utf8');
+  assert.match(main, /pinPopup\(child, popupHostsFor\(contents\)\)/);
+  const pin = main.slice(main.indexOf('function pinPopup'), main.indexOf('/** The source whose visible tab this is'));
+  for (const ev of ['will-navigate', 'will-frame-navigate', 'will-redirect']) assert.match(pin, new RegExp(`wc\\.on\\('${ev}'`));
+  assert.match(pin, /navigationAllowed\(\{ url, kind: 'popup'/);
+  assert.match(pin, /child\.close\(\)/);
+  assert.match(main, /navigationAllowed\(\{ url, kind: 'tab', sourceHosts: source\.hosts \}\)/);
+  assert.match(main, /wc\.on\('will-redirect', \(e\) => \{\s*if \(e\.isMainFrame\) keepOnSite\(e, e\.url, navStart\)/);
+  assert.match(main, /linkGate\.allowUrl\(wc\.id, clickedUrl, Date\.now\(\)\)\) \{\s*void shell\.openExternal\(url\)/);
+  const readme = require('node:fs').readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  assert.match(readme, /if it tries to go anywhere else, it closes/);
+});
+
+// ---------- NM-34: the ad blocker never rewrites a site's CSP ----------
+test('NM-34: responses keep the site\'s headers byte for byte; the blocker\'s header hook is never called', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', f), 'utf8');
+  const sessions = read('src/main/sessions.ts');
+  assert.doesNotMatch(sessions, /blocker!?\.onHeadersReceived\(/, 'the $csp merge path is gone');
+  const hook = sessions.slice(sessions.indexOf('ses.webRequest.onHeadersReceived('), sessions.indexOf('ses.webRequest.onHeadersReceived(null)'));
+  assert.doesNotMatch(hook, /responseHeaders/, 'no listener rewrites response headers');
+  assert.match(hook, /cb\(\{\}\)/);
+  assert.match(read('README.md'), /never changes a site's response headers/);
+});
+
+// ---------- NM-38: the theme proxy is https only ----------
+test('NM-38: an http stylesheet URL returns null and makes no request', async () => {
+  const { isThemeFetchUrl, pinnedFetch } = dist('netGuard.js');
+  assert.equal(isThemeFetchUrl('http://cdn.example.com/site.css'), false);
+  assert.equal(isThemeFetchUrl('https://cdn.example.com:8443/site.css'), false, 'non-default port');
+  assert.equal(isThemeFetchUrl('https://cdn.example.com/site.css'), true);
+  let requests = 0;
+  const request = () => { requests++; throw new Error('should not connect'); };
+  let lookups = 0;
+  const lookup = (h, o, cb) => { lookups++; cb(null, [{ address: '93.184.215.14', family: 4 }]); };
+  await assert.rejects(pinnedFetch({ lookup, request })('http://cdn.example.com/site.css', { redirect: 'manual', credentials: 'omit' }), /http: not allowed/);
+  assert.equal(requests + lookups, 0, 'no DNS lookup, no request');
+  const theme = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'theme.ts'), 'utf8');
+  const handler = theme.slice(theme.indexOf("ipcMain.handle('nm-theme:fetch'"));
+  assert.ok(handler.indexOf('isThemeFetchUrl(url)') > 0 && handler.indexOf('isThemeFetchUrl(url)') < handler.indexOf('pinnedFetch('), 'checked before any fetch');
+});
+
+// ---------- NM-39: hidden checks never call into the page's own world ----------
+test('NM-39: no plain executeJavaScript( call remains in pageLoader.ts', () => {
+  const src = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'pageLoader.ts'), 'utf8');
+  assert.doesNotMatch(src, /\.executeJavaScript\(/);
+  assert.match(src, /executeJavaScriptInIsolatedWorld\(ISOLATED_WORLD, \[\{ code: 'window\.scrollTo\(0, 2500\); 0' \}\]\)/);
+});
+
+// ---------- NM-42: device and screen-capture handlers ----------
+test('NM-42: every session refuses devices and screen capture, and the permission helper denies them too', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
+  const sessions = read('sessions.ts');
+  const deny = sessions.slice(sessions.indexOf('export function denyDevices'), sessions.indexOf('/** Set up (or refresh)'));
+  assert.match(deny, /setDevicePermissionHandler\(\(\) => false\)/);
+  assert.match(deny, /setDisplayMediaRequestHandler\(\(_req, cb\) => cb\(null\)\)/);
+  for (const ev of ['select-hid-device', 'select-usb-device', 'select-serial-port']) assert.match(deny, new RegExp(`ses\\.on\\('${ev}', \\(e[^]*?e\\.preventDefault\\(\\)`), ev);
+  assert.match(sessions.slice(sessions.indexOf('export function prepareSession')), /denyDevices\(ses\)/);
+  const main = read('main.ts');
+  assert.match(main, /denyDevices\(session\.defaultSession\)/);
+  assert.match(main, /contents\.on\('select-bluetooth-device', \(e, _devices, cb\) => \{\s*e\.preventDefault\(\);\s*cb\(''\);/);
+  const { permissionAllowed } = dist('securityCore.js');
+  for (const permission of ['hid', 'serial', 'usb', 'bluetooth', 'display-capture', 'media', 'geolocation']) {
+    assert.equal(permissionAllowed({ permission, isMainFrame: true, requestingUrl: 'https://www.nytimes.com/', source: { hosts: ['nytimes.com'] } }), false, permission);
+  }
+});
+
+// ---------- NM-41: public files don't point at the private notes ----------
+test('NM-41: public-bound files never name the private repo, and the signing docs never print the private key', () => {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const root = path.join(__dirname, '..');
+  const ls = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' });
+  if (ls.status !== 0) return; // not a git checkout
+  const privateName = ['news', 'monitor', 'private'].join('-');
+  const isPrivate = (f) => f.startsWith('security-review/') || f === 'HANDOFF.md' || f === 'CLAUDE.md';
+  const offenders = ls.stdout.split('\n').filter((f) => f && !isPrivate(f) && f !== 'package-lock.json')
+    .filter((f) => { try { return fs.readFileSync(path.join(root, f), 'utf8').toLowerCase().includes(privateName); } catch { return false; } });
+  assert.deepEqual(offenders, [], 'public-bound files naming the private repo');
+  // No public-bound file points readers at the private notes (built from parts so this file doesn't match itself).
+  const pointer = new RegExp(['see', 'HANDOFF'].join(' ') + '|' + ['REPORT', 'md'].join('\\.'), 'i');
+  const pointing = ls.stdout.split('\n').filter((f) => f && !isPrivate(f) && f !== 'package-lock.json')
+    .filter((f) => { try { return pointer.test(fs.readFileSync(path.join(root, f), 'utf8')); } catch { return false; } });
+  assert.deepEqual(pointing, [], 'public-bound files pointing at the private notes');
+  for (const f of ['.npmrc', 'src/main/adblockGuard.ts', 'scripts/git-hooks/pre-push']) {
+    const text = fs.readFileSync(path.join(root, f), 'utf8').split('\n').filter((l) => !/^private=/.test(l)).join('\n');
+    assert.doesNotMatch(text, /exploit/i, f);
+  }
+  const doc = fs.readFileSync(path.join(root, 'docs', 'RELEASE-SIGNING.md'), 'utf8');
+  assert.doesNotMatch(doc, /console\.log\([^)]*privateKey/);
+  assert.doesNotMatch(doc, /add-generic-password[^\n]*-w\s*$/m, 'no paste-at-the-prompt step');
+  const script = fs.readFileSync(path.join(root, 'scripts', 'make-signing-key.js'), 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  assert.match(script, /spawnSync\('security', \['-i'\], \{\s*input:/, 'key goes to security on stdin, not argv');
+  assert.doesNotMatch(script, /console\.(log|error)\([^)]*secret/);
+  assert.doesNotMatch(script, /writeFileSync|clipboard|pbcopy/);
+});
+
+// ---------- NM-37: library validation off, so the app checks its own bundle ----------
+test('NM-37: a packaged build verifies its own bundle before any session opens; dev runs skip it', () => {
+  const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', f), 'utf8');
+  const ent = read('build/entitlements.mac.plist');
+  assert.match(ent, /com\.apple\.security\.cs\.disable-library-validation/, 'the reason for the check is still there');
+  const sec = read('src/main/security.ts');
+  const fn = sec.slice(sec.indexOf('export function verifyOwnBundle'));
+  assert.match(fn, /if \(!app\.isPackaged \|\| process\.platform !== 'darwin'\) return Promise\.resolve\(true\);/, 'only when packaged');
+  assert.match(fn, /execFile\('\/usr\/bin\/codesign', \['--verify', '--deep', '--strict', bundle\]/);
+  const main = read('src/main/main.ts');
+  const ready = main.slice(main.indexOf('app.whenReady().then(async'));
+  const check = ready.indexOf('await verifyOwnBundle()');
+  assert.ok(check > 0, 'startup awaits the check');
+  for (const later of ['session.defaultSession.setPermissionRequestHandler', 'loadConfig()', 'prepareCookieMigration()', 'store.load()']) {
+    assert.ok(ready.indexOf(later) > check, `${later} comes after the check`);
+  }
+  assert.match(ready.slice(check, check + 900), /app\.exit\(1\)/, 'a modified bundle quits');
 });
 
 // ---------- NM-21: dependency install scripts ----------
@@ -466,13 +721,41 @@ test('pre-push guard blocks the security review from the public repo only', () =
   const { spawnSync } = require('node:child_process');
   const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: path.join(__dirname, '..'), encoding: 'utf8' }).stdout.trim();
   if (!/^[0-9a-f]{40}$/.test(head)) return; // not a git checkout (e.g. a source tarball)
-  if (!fs.existsSync(path.join(__dirname, '..', 'security-review'))) return; // a checkout without the review
-  const push = (url) =>
-    spawnSync('sh', [hook, 'public', url], { cwd: path.join(__dirname, '..'), input: `refs/heads/x ${head} refs/heads/x ${'0'.repeat(40)}\n`, encoding: 'utf8' }).status;
+  if (!fs.existsSync(path.join(__dirname, '..', 'security-review'))) return; // a checkout without the private notes
+  const push = (url, remote = 'origin') =>
+    spawnSync('sh', [hook, remote, url], { cwd: path.join(__dirname, '..'), input: `refs/heads/x ${head} refs/heads/x ${'0'.repeat(40)}\n`, encoding: 'utf8' }).status;
   for (const url of ['https://github.com/Jprdgza/news-monitor.git', 'git@github.com:JPRDGZA/News-Monitor.git', 'https://github.com/jprdgza/news-monitor/']) {
     assert.equal(push(url), 1, url);
   }
-  assert.equal(push('https://github.com/Jprdgza/news-monitor-private.git'), 0);
+  assert.equal(push('https://github.com/Jprdgza/another-repo.git'), 0);
+});
+
+test('NM-40: the pre-push guard catches every spelling of the public URL, and the remote named public', () => {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const root = path.join(__dirname, '..');
+  const hook = path.join(root, 'scripts', 'git-hooks', 'pre-push');
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+  if (!/^[0-9a-f]{40}$/.test(head) || !fs.existsSync(path.join(root, 'security-review'))) return;
+  const push = (url, remote = 'origin') =>
+    spawnSync('sh', [hook, remote, url], { cwd: root, input: `refs/heads/x ${head} refs/heads/x ${'0'.repeat(40)}\n`, encoding: 'utf8' }).status;
+  for (const url of [
+    'https://github.com/Jprdgza/news-monitor.git/',
+    'https://github.com/Jprdgza/news-monitor/.git',
+    'https://github.com/jprdgza//news-monitor',
+    'https://github.com//jprdgza/news-monitor//',
+    'ssh://git@github.com/Jprdgza/news-monitor.git',
+    'ssh://git@github.com:22/jprdgza/news-monitor',
+    'git@github.com:jprdgza/news-monitor',
+    'git@github.com:/jprdgza/news-monitor.git/',
+    'HTTPS://GITHUB.COM/JPRDGZA/NEWS-MONITOR',
+  ]) {
+    assert.equal(push(url), 1, url);
+  }
+  assert.equal(push('https://example.invalid/anything.git', 'public'), 1, 'remote named public');
+  for (const url of ['https://github.com/Jprdgza/another-repo.git', 'https://github.com/someone/news-monitor', 'https://github.com/jprdgza/news-monitor-fork']) {
+    assert.equal(push(url), 0, url);
+  }
 });
 
 test('NM-23: only the source\'s own top-level page gets full screen or clipboard writes; iframes never do', () => {
@@ -729,7 +1012,7 @@ test('NM-29: a custom source whose page connects to a private address is stopped
   const read = (f) => require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8');
   const sessions = read('sessions.ts');
   assert.match(sessions, /ses\.resolveHost\(host\)/);
-  assert.match(sessions, /onHeadersReceived\([^]*?if \(custom && connectedToPrivateAddress\(d[^)]*\)\) \{\s*blockSource\(id, d\);\s*return cb\(\{ cancel: true \}\);/);
+  assert.match(sessions, /if \(custom\) \{\s*ses\.webRequest\.onHeadersReceived\([^]*?if \(connectedToPrivateAddress\(d[^)]*\)\) \{\s*blockSource\(id, d\);\s*return cb\(\{ cancel: true \}\);/);
   assert.match(sessions, /webContents\.fromId\(d\.webContentsId\)\?\.stop\(\)/);
   assert.match(sessions, /refreshSessions\(\) \{\s*blockedSources\.clear\(\);/);
   assert.match(read('watcher.ts'), /if \(isSourceBlocked\(source\.id\)\)/);

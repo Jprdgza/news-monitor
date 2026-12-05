@@ -11,7 +11,7 @@ import { ipcMain, type WebContents } from 'electron';
 import { isPublicHttpUrl, type Config } from './configCore';
 import { getConfig } from './config';
 import { log } from './log';
-import { pinnedFetch, readCappedBytes } from './netGuard';
+import { isThemeFetchUrl, pinnedFetch, readCappedBytes } from './netGuard';
 
 export type Flavor = 'latte' | 'frappe' | 'macchiato' | 'mocha';
 
@@ -228,6 +228,9 @@ export function registerThemeIpc(sourceOf: (wc: WebContents) => string | undefin
   ipcMain.handle('nm-theme:fetch', async (e, url: unknown) => {
     const id = sourceOf(e.sender);
     if (!id || typeof url !== 'string' || url.length > 4000 || !isPublicHttpUrl(url) || !themedFor(getConfig(), id)) return null;
+    // https on the default port only: a plain-http stylesheet the page itself couldn't load (mixed
+    // content) must not be fetched here and applied to a signed-in page (NM-38).
+    if (!isThemeFetchUrl(url)) return null;
     // Only the source's own frames may use this fetch, not ad or other third-party iframes (NM-05).
     const frameUrl = e.senderFrame?.url ?? '';
     if (!frameUrl || !ownsUrl(id, frameUrl)) return null;

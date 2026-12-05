@@ -45,39 +45,103 @@ export function unexpectedLaunchArg(argv: readonly string[]): string | undefined
   return argv.find((a) => !ALLOWED_FLAGS.has(a) && !/^-psn_\d+_\d+$/.test(a));
 }
 
+/** A URL as the gate compares it: `new URL().href`, or '' if it doesn't parse. */
+export function normalizeLinkUrl(url: string): string {
+  try {
+    return new URL(url).href;
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Decides whether a page may send a link to the user's default browser (NM-08). A page or an ad
- * inside it can call window.open() at any time; only a click or key press in that page in the last
- * moment counts, and each one opens at most one link.
+ * Decides whether a page may open a URL outside itself: the default browser (NM-08), a sign-in
+ * popup (NM-20), a download (NM-19) or an off-site navigation (NM-33). Since NM-32 a click or key
+ * press anywhere in the tab isn't enough, because the page and all of its ad iframes share one
+ * webContents. What counts is a report from the tab's own top-level page (a session preload, see
+ * linkPreload.ts) that the user clicked, or pressed Enter on, a link to exactly this URL in the
+ * last moment. Each report allows one open. For "Sign in with Google/Apple" buttons drawn inside
+ * the provider's own iframe, a click in that provider's frame allows one popup to that provider.
  */
-export class ExternalOpenGate {
-  #gestures = new Map<number, { at: number; used: boolean }>();
+export class LinkGate {
+  #links = new Map<number, { url: string; at: number; used: boolean }>();
+  #providers = new Map<number, { host: string; at: number; used: boolean }>();
+  #clicks = new Map<number, { at: number; used: boolean }>();
   #windowMs: number;
 
   constructor(windowMs = 2000) {
     this.#windowMs = windowMs;
   }
 
-  /** Record a click, tap or key press in the page with this webContents id. */
-  noteGesture(contentsId: number, now: number) {
-    this.#gestures.set(contentsId, { at: now, used: false });
+  #fresh(r: { at: number; used: boolean } | undefined, now: number): boolean {
+    return !!r && !r.used && now >= r.at && now - r.at <= this.#windowMs;
   }
 
-  /** May this page open a link in the browser now? Uses up the gesture if so. */
-  allow(contentsId: number, now: number): boolean {
-    const g = this.#gestures.get(contentsId);
-    if (!g || g.used || now - g.at > this.#windowMs || now < g.at) return false;
-    g.used = true;
+  /**
+   * The top-level page reported a link the user clicked or pressed Enter on. A report from any
+   * other frame (an ad iframe) is ignored.
+   */
+  noteLink(contentsId: number, url: string, fromMainFrame: boolean, now: number) {
+    const href = normalizeLinkUrl(url);
+    if (!fromMainFrame || !href) return;
+    this.#links.set(contentsId, { url: href, at: now, used: false });
+  }
+
+  /** The user clicked inside an identity provider's own frame (its sign-in button). */
+  noteProviderClick(contentsId: number, providerHost: string, now: number) {
+    if (!providerHost) return;
+    this.#providers.set(contentsId, { host: providerHost.toLowerCase(), at: now, used: false });
+  }
+
+  /** A trusted mouse click or tap anywhere in the tab. Only ever used to offer a confirmation dialog. */
+  noteClick(contentsId: number, now: number) {
+    this.#clicks.set(contentsId, { at: now, used: false });
+  }
+
+  /** Did the user just click or press Enter on a link to exactly this URL in the top page? Used once. */
+  allowUrl(contentsId: number, url: string, now: number): boolean {
+    const r = this.#links.get(contentsId);
+    const href = normalizeLinkUrl(url);
+    if (!href || !this.#fresh(r, now) || r!.url !== href) return false;
+    r!.used = true;
+    return true;
+  }
+
+  /** May this tab open a sign-in popup to `url` (whose host is a listed provider)? Used once. */
+  allowProviderPopup(contentsId: number, url: string, now: number): boolean {
+    if (this.allowUrl(contentsId, url, now)) return true;
+    const p = this.#providers.get(contentsId);
+    let host = '';
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    if (!this.#fresh(p, now) || p!.host !== host) return false;
+    p!.used = true;
+    return true;
+  }
+
+  /** Was there a trusted click in the tab just now (for the confirmation dialog only)? Used once. */
+  recentClick(contentsId: number, now: number): boolean {
+    const c = this.#clicks.get(contentsId);
+    if (!this.#fresh(c, now)) return false;
+    c!.used = true;
     return true;
   }
 
   forget(contentsId: number) {
-    this.#gestures.delete(contentsId);
+    this.#links.delete(contentsId);
+    this.#providers.delete(contentsId);
+    this.#clicks.delete(contentsId);
   }
 }
 
-/** Input events that count as the user acting on a page. */
-export const GESTURE_INPUT_TYPES = new Set(['mouseDown', 'mouseUp', 'rawKeyDown', 'keyDown', 'gestureTap']);
+/**
+ * Input events recorded as a click in a tab (only to offer a confirmation dialog, NM-32). Key
+ * presses never count: Space or an arrow key to scroll must not let an ad open anything.
+ */
+export const GESTURE_INPUT_TYPES = new Set(['mouseDown', 'gestureTap']);
 
 /** How many launches the cookie re-encryption may fail to verify before the plain-text copies are removed anyway. */
 export const MAX_COOKIE_MIGRATION_ATTEMPTS = 3;
@@ -101,13 +165,65 @@ export function downloadAllowed(o: { hidden: boolean; gesture: boolean }): boole
   return !o.hidden && o.gesture;
 }
 
+/** Third-party sign-in providers that may open as popups. Publisher sign-in stays inside the tab. */
+const IDENTITY_HOSTS = new Set([
+  'accounts.google.com',
+  'appleid.apple.com',
+  'www.facebook.com',
+  'm.facebook.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+]);
 /**
- * May a page open a third-party sign-in popup (NM-20)? Only for a listed identity provider, and only
- * right after a click or key press in that page, so an ad can't pop up a Google or Apple consent
- * screen on a timer. A non-provider URL doesn't use up the click.
+ * www.facebook.com and m.facebook.com also serve any page, so only their login and OAuth paths
+ * count as sign-in (NM-33).
  */
-export function identityPopupAllowed(isProvider: boolean, gate: ExternalOpenGate, contentsId: number, now: number): boolean {
-  return isProvider && gate.allow(contentsId, now);
+const FACEBOOK_HOSTS = new Set(['www.facebook.com', 'm.facebook.com']);
+const FACEBOOK_SIGN_IN_PATH = /^\/(?:(?:v\d+(?:\.\d+)?\/)?dialog\/oauth|login(?:\.php)?|checkpoint|two_step_verification)(?:[/?#]|$)/;
+
+/** Is this an https sign-in page of a listed identity provider? */
+export function isIdentityProvider(url: string): boolean {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    if (u.protocol !== 'https:' || !IDENTITY_HOSTS.has(host)) return false;
+    return !FACEBOOK_HOSTS.has(host) || FACEBOOK_SIGN_IN_PATH.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Hosts a provider's own sign-in flow passes through; allowed as navigations, never opened as popups themselves. */
+const PROVIDER_FLOW_HOSTS = new Set(['accounts.youtube.com', 'idmsa.apple.com', 'account.live.com', 'login.microsoft.com']);
+
+/**
+ * May a site tab or a sign-in popup's main frame go to `url` (NM-33)? A sign-in popup may only show
+ * identity-provider sign-in pages (and the hosts their flow passes through) and the opener source's
+ * own https pages, for the OAuth return. A tab stays on its source's own hosts, plus identity-provider
+ * sign-in. Anything else is refused; for a tab, main.ts may send it to the browser after a matching
+ * link click (NM-32).
+ */
+export function navigationAllowed(o: { url: string; kind: 'tab' | 'popup'; sourceHosts: readonly string[] }): boolean {
+  let u: URL;
+  try {
+    u = new URL(o.url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (isIdentityProvider(o.url) || (u.protocol === 'https:' && PROVIDER_FLOW_HOSTS.has(host))) return true;
+  if (o.kind === 'popup' && u.protocol !== 'https:') return false;
+  return onHosts(host, o.sourceHosts);
+}
+
+/**
+ * May a page open a third-party sign-in popup (NM-20, NM-32)? Only for a listed identity provider,
+ * and only for a link the user clicked in the top page or a click in that provider's own frame,
+ * so an ad can't pop up a Google or Apple consent screen. A non-provider URL uses up nothing.
+ */
+export function identityPopupAllowed(isProvider: boolean, gate: LinkGate, contentsId: number, url: string, now: number): boolean {
+  return isProvider && gate.allowProviderPopup(contentsId, url, now);
 }
 
 /** The only permissions a site tab can get, and only for the source's own top-level page (NM-23). */

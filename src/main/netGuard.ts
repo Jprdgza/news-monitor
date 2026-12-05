@@ -103,6 +103,16 @@ export function pinnedLookup(addrs: Address[]): net.LookupFunction {
   }) as never;
 }
 
+/** May the theme proxy fetch this URL? https on the default port only (NM-38). */
+export function isThemeFetchUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && u.port === '';
+  } catch {
+    return false;
+  }
+}
+
 const NULL_BODY = new Set([101, 204, 205, 304]);
 const DECODERS: Partial<Record<string, () => NodeJS.ReadWriteStream>> = {
   gzip: () => zlib.createGunzip(),
@@ -117,12 +127,13 @@ const DECODERS: Partial<Record<string, () => NodeJS.ReadWriteStream>> = {
  * Node's resolver while the request resolved the name again on its own, so a rebinding DNS server
  * could answer public for the check and 127.0.0.1 for the connection. Neither feeds nor the theme
  * proxy need session cookies, so this uses Node's own http(s) with a pinned lookup.
- * `lookup` and `request` are stubs in tests.
+ * https only, unless `allowHttp` (NM-38). `lookup` and `request` are stubs in tests.
  */
-export function pinnedFetch(o: { userAgent?: string; lookup?: CallbackLookup; request?: typeof https.request } = {}): FetchLike {
+export function pinnedFetch(o: { userAgent?: string; lookup?: CallbackLookup; request?: typeof https.request; allowHttp?: boolean } = {}): FetchLike {
   return async (url, init) => {
     const u = new URL(url);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`${u.protocol} not allowed`);
+    // Plain http only for a caller that asks for it; none does today (NM-38).
+    if (u.protocol !== 'https:' && !(o.allowHttp && u.protocol === 'http:')) throw new Error(`${u.protocol} not allowed`);
     const host = u.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!isPublicHttpUrl(url)) throw new Error(`${host}: not a public host`);
     const family = net.isIP(host);

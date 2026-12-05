@@ -20,9 +20,12 @@ export const lightweightContents = new Set<number>();
 
 const CACHE_MAX_AGE = 7 * 86_400_000;
 
-/** Did the user just click or press a key in this page? Set by main.ts; uses up the gesture (NM-19). */
-let downloadGesture: (wc: WebContents) => boolean = () => false;
-export function setDownloadGesture(fn: (wc: WebContents) => boolean) {
+/**
+ * Did the user just click a link to this download's URL in the tab's own top-level page? Set by
+ * main.ts; uses up the report (NM-19, NM-32).
+ */
+let downloadGesture: (wc: WebContents, url: string) => boolean = () => false;
+export function setDownloadGesture(fn: (wc: WebContents, url: string) => boolean) {
   downloadGesture = fn;
 }
 
@@ -118,14 +121,16 @@ function attach(ses: Session, id: string) {
   });
   // A name can still rebind between the check and Chromium's own lookup, so a custom source's
   // response from a private or local address is cancelled before its body arrives, and the tab or
-  // check is stopped (NM-29). Electron allows one listener here too, so the ad blocker shares it.
-  if (blockAds || custom) {
+  // check is stopped (NM-29).
+  // The ad blocker's own header hook is never used: for a `$csp=` filter it replaced the site's
+  // Content-Security-Policy with a merged one whose first directives win, which could switch off the
+  // site's script protection (NM-34). Responses keep their headers exactly as the site sent them.
+  if (custom) {
     ses.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => {
-      if (custom && connectedToPrivateAddress(d as { ip?: string })) {
+      if (connectedToPrivateAddress(d as { ip?: string })) {
         blockSource(id, d);
         return cb({ cancel: true });
       }
-      if (blockAds) return blocker!.onHeadersReceived(d, cb);
       cb({});
     });
   } else ses.webRequest.onHeadersReceived(null);
@@ -162,6 +167,27 @@ function directChildOfTop(wc: WebContents | null, requestingUrl: string): boolea
   return !top.framesInSubtree.some((f) => f.frameTreeNodeId !== top.frameTreeNodeId && !direct.has(f.frameTreeNodeId) && originOf(f.url) === origin);
 }
 
+/**
+ * No USB, HID, serial or Bluetooth device and no screen capture for any page (NM-42). Electron denies
+ * most of these by default; these handlers make it explicit, so a future default can't open them.
+ */
+export function denyDevices(ses: Session) {
+  ses.setDevicePermissionHandler(() => false);
+  ses.setDisplayMediaRequestHandler((_req, cb) => cb(null));
+  ses.on('select-hid-device', (e, _details, cb) => {
+    e.preventDefault();
+    cb(null);
+  });
+  ses.on('select-usb-device', (e, _details, cb) => {
+    e.preventDefault();
+    cb();
+  });
+  ses.on('select-serial-port', (e, _ports, _wc, cb) => {
+    e.preventDefault();
+    cb('');
+  });
+}
+
 /** Set up (or refresh) the session for a source. Safe to call repeatedly. */
 export function prepareSession(id: string): Session {
   const ses = session.fromPartition(partitionFor(id));
@@ -185,11 +211,14 @@ export function prepareSession(id: string): Session {
       });
     ses.setPermissionRequestHandler((wc, permission, cb, details) => cb(ask(wc, permission, details.isMainFrame, details.requestingUrl ?? '')));
     ses.setPermissionCheckHandler((wc, permission, _origin, details) => ask(wc, permission, details.isMainFrame, details.requestingUrl ?? ''));
-    // Downloads only from a visible tab, right after a click there (NM-19). Without this, Electron
-    // shows a Save dialog for any download, even one an ad starts in a hidden check window.
+    denyDevices(ses);
+    // Downloads only from a visible tab, right after the user clicked a link to that file in the
+    // tab's own page (NM-19, NM-32). Without this, Electron shows a Save dialog for any download,
+    // even one an ad starts in a hidden check window. The first URL of the chain is the link's.
     ses.on('will-download', (e, item, wc) => {
       const hidden = !wc || wc.isDestroyed() || lightweightContents.has(wc.id);
-      if (downloadAllowed({ hidden, gesture: !hidden && downloadGesture(wc) })) return;
+      const linkUrl = item.getURLChain()[0] ?? item.getURL();
+      if (downloadAllowed({ hidden, gesture: !hidden && downloadGesture(wc, linkUrl) })) return;
       e.preventDefault();
       let host = '';
       try {
@@ -201,6 +230,8 @@ export function prepareSession(id: string): Session {
     });
     // Reading theme (does nothing outside visible tabs, or while the theme is off).
     ses.registerPreloadScript({ type: 'frame', filePath: THEME_PRELOAD });
+    // Reports the user's own link clicks in the top page, for the link gate (NM-32).
+    ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'linkPreload.js') });
     attach(ses, id);
   }
   return ses;

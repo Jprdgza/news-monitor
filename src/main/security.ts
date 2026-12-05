@@ -14,6 +14,7 @@
 // - Losing a fresh login: cookies are flushed to disk after sign-in windows close, after
 //   navigation, and before quitting.
 import { app, type BrowserWindow, type Session } from 'electron';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './log';
@@ -32,24 +33,35 @@ export function refuseUnexpectedSwitches() {
   }
 }
 
-/** Third-party sign-in providers that may open as popups. Publisher sign-in stays inside the tab. */
-const IDENTITY_HOSTS = new Set([
-  'accounts.google.com',
-  'appleid.apple.com',
-  'www.facebook.com',
-  'm.facebook.com',
-  'login.microsoftonline.com',
-  'login.live.com',
-]);
-
-export function isIdentityProvider(url: string): boolean {
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:' && IDENTITY_HOSTS.has(u.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
+/**
+ * Is the installed bundle still exactly as signed (NM-37)? The app runs with library validation off
+ * (an ad-hoc or self-signed build can't load Electron's frameworks otherwise), and the installed copy
+ * is owned by the user, so code running as the user could swap a framework inside it. A packaged
+ * build checks its own bundle with `codesign --verify --deep --strict` before any site session opens.
+ * It can't stop a library that already loaded into this launch (that code runs first and could read
+ * the Keychain itself), but the app refuses to go on with a modified bundle. Dev runs skip it.
+ * Resolves true when the bundle verifies, or when codesign itself can't run (logged), so a missing
+ * tool never locks the user out.
+ */
+export function verifyOwnBundle(): Promise<boolean> {
+  if (!app.isPackaged || process.platform !== 'darwin') return Promise.resolve(true);
+  const bundle = path.resolve(process.execPath, '..', '..', '..');
+  return new Promise((resolve) => {
+    execFile('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle], { timeout: 20_000 }, (err) => {
+      if (!err) return resolve(true);
+      const e = err as NodeJS.ErrnoException & { killed?: boolean; code?: number | string };
+      if (e.killed || typeof e.code === 'string') {
+        log.warn(`Couldn't check the app's own signature (${e.killed ? 'timed out' : e.code}); continuing`);
+        return resolve(true);
+      }
+      log.error('The app bundle no longer matches its signature');
+      resolve(false);
+    });
+  });
 }
+
+// The identity-provider list and the navigation rules live in securityCore.ts (pure, unit-tested).
+export { isIdentityProvider } from './securityCore';
 
 export const POPUP_OPTIONS = {
   width: 520,

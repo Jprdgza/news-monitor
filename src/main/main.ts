@@ -7,7 +7,7 @@ import { alertInbox, availableDays, dayDigest, dayKey, flaggedNow, markAlertsSee
 import { log, openLogFile } from './log';
 import { notify, setNotificationClickHandler } from './notify';
 import { giveFeedback, resetPrefs } from './prefs';
-import { cleanUserAgent, initBlocker, prepareSession, refreshSessions, setDownloadGesture } from './sessions';
+import { cleanUserAgent, denyDevices, initBlocker, prepareSession, refreshSessions, setDownloadGesture } from './sessions';
 import { activeSources, allSources, findSource, ownsUrl, partitionFor, PRESETS, extractionScript, type ExtractionResult } from './sources';
 import { runInHiddenPage } from './pageLoader';
 import { store } from './store';
@@ -15,8 +15,8 @@ import { palette, pushTheme, registerThemeIpc, themedFor, themeOptions } from '.
 import { Watcher } from './watcher';
 import { appMenuTemplate } from './menu';
 import { availableUpdate, downloadUpdate, runInstaller, runningFromDiskImage, startUpdateChecks } from './update';
-import { ExternalOpenGate, GESTURE_INPUT_TYPES, identityPopupAllowed } from './securityCore';
-import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches } from './security';
+import { GESTURE_INPUT_TYPES, identityPopupAllowed, LinkGate, navigationAllowed } from './securityCore';
+import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches, verifyOwnBundle } from './security';
 
 refuseUnexpectedSwitches();
 
@@ -48,9 +48,10 @@ interface Tab {
 }
 const tabs = new Map<string, Tab>();
 const watcher = new Watcher();
-const externalOpens = new ExternalOpenGate();
-// A download in a site tab needs a click or key press there first (NM-19).
-setDownloadGesture((wc) => externalOpens.allow(wc.id, Date.now()));
+// Opening anything outside the page (browser, sign-in popup, download) needs the user's own click on
+// that link in the tab's top-level page (NM-08, NM-19, NM-20, NM-32).
+const linkGate = new LinkGate();
+setDownloadGesture((wc, url) => linkGate.allowUrl(wc.id, url, Date.now()));
 watcher.dryRun = DRY_RUN;
 
 // Debugging aid: run against a copy of the data folder so tests never touch your real history.
@@ -75,19 +76,28 @@ app.on('second-instance', () => showWindow());
 // Defense in depth: no <webview> tags anywhere, and new windows only where we allow them.
 app.on('web-contents-created', (_e, contents) => {
   contents.on('will-attach-webview', (e) => e.preventDefault());
+  // No Bluetooth device picker for any page (NM-42).
+  contents.on('select-bluetooth-device', (e, _devices, cb) => {
+    e.preventDefault();
+    cb('');
+  });
   // Default for any page (sign-in popups included); site tabs and app windows set their own.
-  // Remember clicks and key presses, so only a link the user acted on reaches their browser (NM-08).
+  // Remember mouse clicks, only to offer a confirmation dialog for a sign-in popup that a page opens
+  // from script; key presses never count (NM-32).
   contents.on('input-event', (_e, input) => {
-    if (GESTURE_INPUT_TYPES.has(input.type)) externalOpens.noteGesture(contents.id, Date.now());
+    if (GESTURE_INPUT_TYPES.has(input.type)) linkGate.noteClick(contents.id, Date.now());
   });
   const id = contents.id;
-  contents.once('destroyed', () => externalOpens.forget(id));
+  contents.once('destroyed', () => linkGate.forget(id));
   contents.setWindowOpenHandler(({ url }) => {
     if (isIdentityProvider(url)) return signInPopup(contents, url);
     if (/^https?:/i.test(url)) openExternalAfterGesture(contents, url);
     return { action: 'deny' };
   });
-  contents.on('did-create-window', (child) => labelPopup(child, () => void flushCookies([contents.session])));
+  contents.on('did-create-window', (child) => {
+    labelPopup(child, () => void flushCookies([contents.session]));
+    pinPopup(child, popupHostsFor(contents));
+  });
   // Pages may only navigate to web pages (no file:, custom app schemes, etc.).
   contents.on('will-navigate', (e, url) => {
     if (!/^https?:/i.test(url)) e.preventDefault();
@@ -95,6 +105,65 @@ app.on('web-contents-created', (_e, contents) => {
   contents.on('will-redirect', (e, url) => {
     if (!/^https?:/i.test(url)) e.preventDefault();
   });
+});
+
+/** Source hosts each open sign-in popup may return to (the opener tab's source). */
+const popupHosts = new Map<number, readonly string[]>();
+
+function popupHostsFor(opener: Electron.WebContents): readonly string[] {
+  const id = tabSourceOf(opener);
+  if (id) return findSource(getConfig(), id)?.hosts ?? [];
+  return popupHosts.get(opener.id) ?? [];
+}
+
+/**
+ * A sign-in popup stays on identity-provider sign-in pages and the opener source's own https pages
+ * (the OAuth return). Any other navigation or redirect of its main frame closes it (NM-33).
+ */
+function pinPopup(child: BrowserWindow, hosts: readonly string[]) {
+  const wc = child.webContents;
+  const id = wc.id;
+  popupHosts.set(id, hosts);
+  wc.once('destroyed', () => popupHosts.delete(id));
+  const guard = (e: Electron.Event, url: string, isMainFrame: boolean) => {
+    if (!isMainFrame || navigationAllowed({ url, kind: 'popup', sourceHosts: hosts })) return;
+    e.preventDefault();
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      /* logged without a host */
+    }
+    log.info(`Closed a sign-in window that tried to go to ${host || 'another page'}`);
+    setImmediate(() => !child.isDestroyed() && child.close());
+  };
+  wc.on('will-navigate', (e) => guard(e, e.url, true));
+  wc.on('will-frame-navigate', (e) => guard(e, e.url, e.isMainFrame));
+  wc.on('will-redirect', (e) => guard(e, e.url, e.isMainFrame));
+}
+
+/** The source whose visible tab this is, if any. */
+function tabSourceOf(wc: Electron.WebContents): string | undefined {
+  for (const [id, tab] of tabs) if (tab.view?.webContents === wc) return id;
+  return undefined;
+}
+
+// Link reports from linkPreload.ts (NM-32). Only a site tab's own top-level page, on the source's
+// own site, can report a link; a click in an iframe counts only inside an identity provider's frame.
+ipcMain.on('nm-link:clicked', (e, href: unknown) => {
+  const id = tabSourceOf(e.sender);
+  const source = id ? findSource(getConfig(), id) : undefined;
+  const frame = e.senderFrame;
+  if (!source || !frame || typeof href !== 'string' || href.length > 4000) return;
+  const top = frame.frameTreeNodeId === e.sender.mainFrame.frameTreeNodeId;
+  if (!top || !ownsUrl(source, frame.url)) return;
+  linkGate.noteLink(e.sender.id, href, true, Date.now());
+});
+ipcMain.on('nm-link:frame-click', (e) => {
+  const frame = e.senderFrame;
+  if (!tabSourceOf(e.sender) || !frame || frame.frameTreeNodeId === e.sender.mainFrame.frameTreeNodeId) return;
+  if (!isIdentityProvider(frame.url)) return;
+  linkGate.noteProviderClick(e.sender.id, new URL(frame.url).hostname, Date.now());
 });
 
 // Make sure a fresh sign-in is on disk before the app exits.
@@ -124,9 +193,22 @@ app.whenReady().then(async () => {
     )
   );
   if (INSTALLER) return runInstaller();
+  // A modified bundle never gets to open the signed-in sessions or the Keychain cookie key (NM-37).
+  if (!(await verifyOwnBundle())) {
+    dialog.showMessageBoxSync({
+      type: 'warning',
+      buttons: ['Quit'],
+      message: "News Monitor's files have been changed since it was installed",
+      detail:
+        'Something modified the app on this Mac, so it won\'t open your sign-ins. Download News Monitor again from its GitHub releases page, install it over this copy, and check your Mac for software you didn\'t install.',
+    });
+    app.exit(1);
+    return;
+  }
   // The app's own windows use the default session and need no permissions at all (NM-14).
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
+  denyDevices(session.defaultSession);
   // The app's own windows never download anything (NM-19).
   session.defaultSession.on('will-download', (e) => e.preventDefault());
   app.userAgentFallback = cleanUserAgent(app.userAgentFallback);
@@ -355,8 +437,31 @@ function ensureView(id: string) {
   view.setBackgroundColor(themedFor(cfg, id) ? palette(cfg).bg : '#ffffff');
   const wc = view.webContents;
   wc.setWindowOpenHandler(({ url }) => handleNewWindow(id, url, wc));
-  wc.on('will-navigate', (e, url) => {
-    if (!/^https?:/i.test(url)) e.preventDefault();
+  // The tab stays on the source's own site (and identity-provider sign-in). Leaving it opens the
+  // page in the browser instead, only if the user clicked that link in the top page (NM-32, NM-33).
+  // A redirect off-site counts the click on the link that started the navigation.
+  let navStart = '';
+  wc.on('did-start-navigation', (e) => {
+    if (e.isMainFrame && !e.isSameDocument) navStart = e.url;
+  });
+  const keepOnSite = (e: Electron.Event, url: string, clickedUrl: string) => {
+    if (navigationAllowed({ url, kind: 'tab', sourceHosts: source.hosts })) return;
+    e.preventDefault();
+    if (/^https?:/i.test(url) && linkGate.allowUrl(wc.id, clickedUrl, Date.now())) {
+      void shell.openExternal(url);
+      return;
+    }
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      /* logged without a host */
+    }
+    log.info(`Kept the ${source.short} tab from leaving for ${host || 'another page'}`);
+  };
+  wc.on('will-navigate', (e) => keepOnSite(e, e.url, e.url));
+  wc.on('will-redirect', (e) => {
+    if (e.isMainFrame) keepOnSite(e, e.url, navStart);
   });
   for (const ev of ['did-navigate', 'did-navigate-in-page', 'page-title-updated'] as const) {
     wc.on(ev as any, () => {
@@ -533,9 +638,12 @@ function openStory(sourceId: string, url: string, storyId?: string) {
 }
 
 /** Links that open a new window: keep a source's links in its tab, allow sign-in popups, send the rest to the browser. */
-/** Send a page's link to the default browser only right after a click or key press in that page (NM-08). */
+/**
+ * Send a page's link to the default browser only when the user just clicked that very link in the
+ * tab's top-level page (NM-08, NM-32). A click elsewhere in the tab doesn't let an ad open anything.
+ */
 function openExternalAfterGesture(wc: Electron.WebContents, url: string) {
-  if (externalOpens.allow(wc.id, Date.now())) {
+  if (linkGate.allowUrl(wc.id, url, Date.now())) {
     void shell.openExternal(url);
   } else {
     let host = '';
@@ -544,16 +652,39 @@ function openExternalAfterGesture(wc: Electron.WebContents, url: string) {
     } catch {
       /* logged without a host */
     }
-    log.info(`Blocked a page from opening ${host || 'a link'} in your browser without a click`);
+    log.info(`Blocked a page from opening ${host || 'a link'} in your browser without a click on that link`);
   }
 }
 
-/** A sign-in popup opens only right after a click or key press in the page that asks for it (NM-20). */
+/**
+ * A sign-in popup opens for a provider link the user clicked in the top page, or a click in the
+ * provider's own button frame (NM-20, NM-32). A page that opens the popup from its own script right
+ * after a click (no matching link) gets a native dialog naming both real hosts, Cancel by default.
+ */
 function signInPopup(wc: Electron.WebContents, url: string): Electron.WindowOpenHandlerResponse {
-  if (identityPopupAllowed(isIdentityProvider(url), externalOpens, wc.id, Date.now())) {
-    return { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS };
+  const now = Date.now();
+  const allow = { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS } as const;
+  if (identityPopupAllowed(isIdentityProvider(url), linkGate, wc.id, url, now)) return allow;
+  const provider = new URL(url).hostname;
+  if (isIdentityProvider(url) && linkGate.recentClick(wc.id, now)) {
+    let page = '';
+    try {
+      page = new URL(wc.getURL()).hostname;
+    } catch {
+      /* named as "This page" */
+    }
+    const options: Electron.MessageBoxSyncOptions = {
+      type: 'question',
+      buttons: ['Cancel', 'Open sign-in window'],
+      defaultId: 0,
+      cancelId: 0,
+      message: `Open a sign-in window for ${provider}?`,
+      detail: `${page || 'This page'} wants to open ${provider} to sign you in. Only continue if you just clicked a sign-in button on ${page || 'this page'}.`,
+    };
+    const choice = win && !win.isDestroyed() ? dialog.showMessageBoxSync(win, options) : dialog.showMessageBoxSync(options);
+    if (choice === 1) return allow;
   }
-  log.info(`Blocked a sign-in popup to ${new URL(url).hostname} that a page opened without a click`);
+  log.info(`Blocked a sign-in popup to ${provider} that didn't follow a click on a sign-in link`);
   return { action: 'deny' };
 }
 

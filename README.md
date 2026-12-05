@@ -118,7 +118,7 @@ By default this only reorders briefings. You can let it nudge alerts too, by at 
 
 ### Reading themes
 
-News pages are recolored by [Dark Reader](https://github.com/darkreader/darkreader)'s dynamic engine, loaded as a preload script. It starts in every frame of a tab before the first paint, so there's no white flash and iframes are themed too. Stylesheets served from other domains, which the page itself isn't allowed to read, are fetched by the main process. Only public `http(s)` URLs returning CSS or images are allowed. Hidden check windows are never themed.
+News pages are recolored by [Dark Reader](https://github.com/darkreader/darkreader)'s dynamic engine, loaded as a preload script. It starts in every frame of a tab before the first paint, so there's no white flash and iframes are themed too. Stylesheets served from other domains, which the page itself isn't allowed to read, are fetched by the main process. Only public `https` URLs (default port) returning CSS or images are allowed. Hidden check windows are never themed.
 
 Two adjustments make news sites look right:
 
@@ -170,7 +170,7 @@ Data lives in `~/Library/Application Support/News Monitor/`:
 
 - Your browsing sessions, history and reading habits stay on your Mac.
 - The app contacts only the news sites you enable, their public RSS feeds, GitHub (the ad-block lists, downloaded once a week from Ghostery's repository on raw.githubusercontent.com, and the daily update check on api.github.com), and, with a reading theme on, the hosts of the stylesheets a page uses.
-- The ad blocker only hides and blocks. Script snippets and replacement files from the downloaded lists are never run in pages.
+- The ad blocker only hides and blocks. Script snippets and replacement files from the downloaded lists are never run in pages, and it never changes a site's response headers, so a site's own security policy (CSP) always applies as the site sent it.
 - It reads front pages at roughly the pace a person would. It never crawls, bulk-downloads articles, or republishes anything.
 
 ## Development
@@ -202,12 +202,12 @@ src/renderer/      the interface (plain TypeScript, no framework)
 
 - The app's own windows are sandboxed, use context isolation and a strict Content Security Policy, and can't navigate.
 - The interface reaches the main process through a short list of IPC calls. Each call checks its sender and validates its arguments.
-- News pages run sandboxed. The only preloads in their frames are the ad blocker's and the theme's, both in an isolated world. Permission requests (camera, location, notifications, …) are denied.
+- News pages run sandboxed. The only preloads in their frames are the ad blocker's, the theme's and one that reports which link you clicked (so a page or ad can't open anything you didn't click), all in an isolated world. Permission requests (camera, location, notifications, …) are denied.
 - The extractor runs in an isolated JavaScript world, so a page can't tamper with it.
 - Links only open in your browser if they are `http(s)`.
 - **Your sign-ins are encrypted at rest.** Cookies are encrypted with a key kept in the macOS Keychain, so another program can't lift your sessions by copying the app's files. Cookies saved by older versions are re-encrypted once, and the plain-text copies are then removed from disk. If that can't be confirmed within three launches, the plain-text copies are removed anyway, which may sign you out of a source.
 - **No debugging backdoor.** The packaged app refuses to start with `--remote-debugging-port` or `--inspect`, and the `RunAsNode`, `NODE_OPTIONS` and inspector fuses are off. The app's code is integrity-checked at launch (asar integrity fuse).
-- **Phishing-resistant sign-in.** Publisher sign-in happens inside the source's tab, whose real host is always shown in the toolbar (with "Not secure" on plain HTTP). Popups open only for Google, Apple, Facebook and Microsoft sign-in, and their title bar always shows the real host. Blank windows, which a page could fill with a fake form, never open.
+- **Phishing-resistant sign-in.** Publisher sign-in happens inside the source's tab, whose real host is always shown in the toolbar (with "Not secure" on plain HTTP). Popups open only for Google, Apple, Facebook and Microsoft sign-in, after you click a sign-in link or button, and their title bar always shows the real host. A sign-in popup can only show that provider's sign-in pages and the source's own site; if it tries to go anywhere else, it closes. A tab stays on its source's own site: a link to another site opens in your browser when you click it, and nothing else can send the tab away. Blank windows, which a page could fill with a fake form, never open.
 - New sign-ins are written to disk within seconds and again before quitting, so a crash doesn't sign you out.
 - Cookies are never logged or sent anywhere. The app reads its cookie file directly only to move cookies saved by older versions into encrypted storage; otherwise only Chromium reads them.
 

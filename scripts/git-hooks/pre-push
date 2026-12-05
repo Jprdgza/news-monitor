@@ -1,15 +1,19 @@
 #!/bin/sh
-# Refuses to push the security review to the PUBLIC repo (Jprdgza/news-monitor).
-# security-review/, HANDOFF.md and CLAUDE.md describe vulnerabilities and how to exploit them;
-# they belong only on the private repo (Jprdgza/news-monitor-private).
+# Refuses to push the maintainer's private notes (the paths in $private below) to the PUBLIC repo
+# (Jprdgza/news-monitor). They stay in the maintainer's own copy only.
 # Turn on once per clone:  git config core.hooksPath scripts/git-hooks
 remote="$1"; url="$2"
-# GitHub owner and repo names aren't case-sensitive, so compare in lower case.
-lc=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
-case "$lc" in
-  *[:/]jprdgza/news-monitor|*[:/]jprdgza/news-monitor.git|*[:/]jprdgza/news-monitor/) ;;  # public repo
-  *) exit 0 ;;
-esac
+# Is this the public repo? Normalize the URL first (NM-40): lower case (GitHub names aren't
+# case-sensitive), no scheme or user ("ssh://git@", "https://"), scp-style "host:" as "host/",
+# repeated slashes collapsed, trailing slashes, "/.git" and ".git" removed. Then compare the last two
+# path parts with the public owner/repo exactly. The remote named "public" always counts as public.
+norm=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]' | sed -E \
+  -e 's#^[a-z][a-z0-9+.-]*://##' -e 's#^[^@/]*@##' -e 's#^([^/:]+):#\1/#' -e 's#/+#/#g' \
+  -e 's#/+$##' -e 's#/\.git$##' -e 's#\.git$##' -e 's#/+$##')
+owner_repo=$(printf '%s' "$norm" | awk -F/ 'NF >= 2 { print $(NF-1) "/" $NF }')
+if [ "$owner_repo" != "jprdgza/news-monitor" ] && [ "$remote" != "public" ]; then
+  exit 0
+fi
 private='^(security-review/|HANDOFF\.md$|CLAUDE\.md$)'
 zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref remote_sha; do
@@ -22,7 +26,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "Refusing to push $local_ref to the public repo ($url):" >&2
     echo "it contains or touched private security files:" >&2
     echo "$hits" | sed 's/^/  /' >&2
-    echo "Publish from a branch that never had them (see HANDOFF.md, 'Keep this out of the public repo')." >&2
+    echo "Publish from a branch or clone that never had them." >&2
     exit 1
   fi
 done
