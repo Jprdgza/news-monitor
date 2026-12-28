@@ -5,6 +5,7 @@
 import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { limitAlertLog, limitStories } from './storeLimits';
 import { BOILERPLATE_SOURCE, TICKER_SOURCE } from './textClean';
 import type { Scope, Topic } from './topics';
 
@@ -104,8 +105,6 @@ export function writeJson(name: string, data: unknown) {
 }
 export const readData = readJson;
 
-const KEEP_DAYS = 45;
-
 const TICKERS = new RegExp(TICKER_SOURCE, 'g');
 const JUNK_PREVIEW = new RegExp(BOILERPLATE_SOURCE, 'i');
 
@@ -144,6 +143,7 @@ class Store {
     this.state = { ...this.state, ...readJson<Partial<AppState>>('state.json', {}), checking: false };
     if (!this.state.alertsSeenAt) this.state.alertsSeenAt = Date.now();
     for (const l of Object.values(this.state.login)) if (l.lastDefinite || l.loggedIn) l.everSignedIn = true;
+    this.trimAlertLog();
   }
 
   reindex() {
@@ -156,10 +156,11 @@ class Store {
   }
 
   saveStories() {
-    const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
-    const before = this.stories.length;
-    this.stories = this.stories.filter((s) => s.lastSeen >= cutoff);
-    if (this.stories.length !== before) this.reindex();
+    const kept = limitStories(this.stories, Date.now());
+    if (kept !== this.stories) {
+      this.stories = kept;
+      this.reindex();
+    }
     writeJson('stories.json', this.stories);
   }
 
@@ -167,7 +168,24 @@ class Store {
     writeJson('state.json', this.state);
   }
 
+  private alertsTrimmedAt = 0;
+  /** Drop alert lines older than 45 days, at most once a day (NM-A10). */
+  private trimAlertLog() {
+    if (Date.now() - this.alertsTrimmedAt < 86_400_000) return;
+    this.alertsTrimmedAt = Date.now();
+    try {
+      const text = fs.readFileSync(file('alerts.jsonl'), 'utf8');
+      const kept = limitAlertLog(text, Date.now());
+      if (kept === text) return;
+      fs.writeFileSync(file('alerts.jsonl.tmp'), kept, { mode: 0o600 });
+      fs.renameSync(file('alerts.jsonl.tmp'), file('alerts.jsonl'));
+    } catch {
+      /* no alert log yet */
+    }
+  }
+
   appendAlertLog(entry: AlertRecord) {
+    this.trimAlertLog();
     fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
     fs.appendFileSync(file('alerts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 });
   }

@@ -154,21 +154,30 @@ export function pinnedFetch(o: { userAgent?: string; lookup?: CallbackLookup; re
         },
       });
       req.on('response', (res) => {
-        const headers = new Headers();
-        for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) for (const x of ([] as string[]).concat(v)) headers.append(k, x);
-        const status = res.statusCode ?? 0;
-        if (NULL_BODY.has(status) || (status >= 300 && status < 400)) {
-          res.resume();
-          return resolve(new Response(null, { status, headers }));
+        // A throw in here would be an uncaught exception in the main process, not a rejection (NM-A06).
+        try {
+          const status = res.statusCode ?? 0;
+          // fetch's Response only takes 200 to 599; a server can send any three digits.
+          if (status < 200 || status > 599) throw new Error(`${host}: unexpected HTTP status ${status}`);
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) for (const x of ([] as string[]).concat(v)) headers.append(k, x);
+          if (NULL_BODY.has(status) || (status >= 300 && status < 400)) {
+            res.resume();
+            return resolve(new Response(null, { status, headers }));
+          }
+          const decode = DECODERS[String(res.headers['content-encoding'] ?? '').trim().toLowerCase()];
+          const stream = decode ? res.pipe(decode()) : res;
+          if (decode) {
+            res.on('error', (e) => (stream as unknown as Readable).destroy(e));
+            headers.delete('content-encoding');
+            headers.delete('content-length');
+          }
+          resolve(new Response(Readable.toWeb(stream as Readable) as ReadableStream<Uint8Array>, { status, headers }));
+        } catch (e) {
+          res.on('error', () => {}); // destroying it may still report an error
+          res.destroy();
+          reject(e);
         }
-        const decode = DECODERS[String(res.headers['content-encoding'] ?? '').trim().toLowerCase()];
-        const stream = decode ? res.pipe(decode()) : res;
-        if (decode) {
-          res.on('error', (e) => (stream as unknown as Readable).destroy(e));
-          headers.delete('content-encoding');
-          headers.delete('content-length');
-        }
-        resolve(new Response(Readable.toWeb(stream as Readable) as ReadableStream<Uint8Array>, { status, headers }));
       });
       req.on('error', (e) => reject(init.signal?.aborted ? new Error('timed out') : e));
       req.end();

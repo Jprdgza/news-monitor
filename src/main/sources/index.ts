@@ -1,6 +1,8 @@
 // The list of sources currently turned on, built from presets + custom sources in the config.
 import type { Config } from '../configCore';
 import { BOILERPLATE_SOURCE, TICKER_SOURCE } from '../textClean';
+import { isOwnArticleUrl } from '../rssParse';
+import { httpsUpgrade } from '../securityCore';
 import { extractFrontPage, extractPreview } from './extract';
 import { PRESETS, customSource } from './presets';
 import type { ExtractOptions, SourceDef } from './types';
@@ -57,12 +59,11 @@ export const previewScript = () =>
 
 export { isLiveUrl } from '../rssParse';
 
-/** Does this URL belong to the source's site? */
-export function ownsUrl(s: SourceDef, url: string): boolean {
-  try {
-    const host = new URL(url).hostname;
-    return s.hosts.some((h) => host === h || host.endsWith('.' + h));
-  } catch {
-    return false;
-  }
-}
+/**
+ * Is this an https URL on the source's own site, with no user name, password or odd port (NM-A03)?
+ * The same rule as for feed links.
+ */
+export const ownsUrl = (s: SourceDef, url: string): boolean => isOwnArticleUrl(s, url);
+
+/** `url` as the source's tab may load it: itself if ownsUrl, the https version of its http URL, or null. */
+export const tabUrl = (s: SourceDef, url: string): string | null => (ownsUrl(s, url) ? url : httpsUpgrade(url, s.hosts));

@@ -45,6 +45,50 @@ export function unexpectedLaunchArg(argv: readonly string[]): string | undefined
   return argv.find((a) => !ALLOWED_FLAGS.has(a) && !/^-psn_\d+_\d+$/.test(a));
 }
 
+/**
+ * Is SSLKEYLOGFILE set (NM-A09)? Chromium then writes the keys of every https connection to that file, so
+ * another program could read the signed-in traffic. It is an environment variable, so the argument
+ * check doesn't see it.
+ */
+export const tlsKeyLogRequested = (env: Readonly<Record<string, string | undefined>>): boolean => !!env.SSLKEYLOGFILE;
+
+/**
+ * Arguments for `codesign` to check the app's own bundle (NM-37, NM-A08). With a pinned certificate the
+ * signature must also be from that certificate and for this app, not just any valid one.
+ */
+export function bundleCheckArgs(bundle: string, pin?: { identifier: string; certificate: string }): string[] {
+  const args = ['--verify', '--deep', '--strict'];
+  if (pin?.certificate) {
+    if (!/^[0-9A-F]{40}$/i.test(pin.certificate) || !/^[\w.-]+$/.test(pin.identifier)) throw new Error('invalid signing pin');
+    args.push(`-R=identifier "${pin.identifier}" and certificate leaf = H"${pin.certificate}"`);
+  }
+  return [...args, bundle];
+}
+
+export type BundleRun = 'pass' | 'fail' | 'timeout' | 'missing';
+export type BundleCheck = 'ok' | 'changed' | 'unchecked';
+/** How long codesign gets, first and on the one retry. */
+export const BUNDLE_CHECK_MS = [20_000, 60_000] as const;
+
+/**
+ * Turn codesign's outcome into a decision (NM-A08). A timeout is tried once more with longer, then the
+ * app refuses to start: before, slowing the check down was enough to skip it. A Mac where codesign
+ * can't run at all isn't locked out; the caller logs it.
+ */
+export async function checkBundle(run: (timeoutMs: number) => Promise<BundleRun>, warn: (m: string) => void): Promise<BundleCheck> {
+  for (const ms of BUNDLE_CHECK_MS) {
+    const r = await run(ms);
+    if (r === 'pass') return 'ok';
+    if (r === 'fail') return 'changed';
+    if (r === 'missing') {
+      warn("Couldn't run codesign to check the app's own signature; continuing");
+      return 'ok';
+    }
+    warn(`Checking the app's own signature took longer than ${ms / 1000} seconds`);
+  }
+  return 'unchecked';
+}
+
 /** A URL as the gate compares it: `new URL().href`, or '' if it doesn't parse. */
 export function normalizeLinkUrl(url: string): string {
   try {
@@ -199,7 +243,7 @@ const PROVIDER_FLOW_HOSTS = new Set(['accounts.youtube.com', 'idmsa.apple.com', 
 /**
  * May a site tab or a sign-in popup's main frame go to `url` (NM-33)? A sign-in popup may only show
  * identity-provider sign-in pages (and the hosts their flow passes through) and the opener source's
- * own https pages, for the OAuth return. A tab stays on its source's own hosts, plus identity-provider
+ * own https pages, for the OAuth return. A tab stays on its source's own https hosts, plus identity-provider
  * sign-in. Anything else is refused; for a tab, main.ts may send it to the browser after a matching
  * link click (NM-32).
  */
@@ -210,11 +254,103 @@ export function navigationAllowed(o: { url: string; kind: 'tab' | 'popup'; sourc
   } catch {
     return false;
   }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  // Plain http never loads, in a tab either: anyone on the network could rewrite the page (NM-A03).
+  if (u.protocol !== 'https:') return false;
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
-  if (isIdentityProvider(o.url) || (u.protocol === 'https:' && PROVIDER_FLOW_HOSTS.has(host))) return true;
-  if (o.kind === 'popup' && u.protocol !== 'https:') return false;
+  if (isIdentityProvider(o.url) || PROVIDER_FLOW_HOSTS.has(host)) return true;
   return onHosts(host, o.sourceHosts);
+}
+
+/**
+ * The life of one sign-in popup, without Electron (NM-A01). It stays hidden (`waiting`) until a page
+ * that navigationAllowed() accepts has committed, and only then shows. A main-frame navigation
+ * anywhere else, in any state, closes it. Chromium commits about:blank without a request, so
+ * will-navigate never fires for it, and document.write() into the window's first empty document
+ * fires no navigation event at all: that is why the window can't show before a real commit.
+ */
+export class PopupGuard {
+  state: 'waiting' | 'shown' | 'closed' = 'waiting';
+  #first = true;
+  constructor(private readonly sourceHosts: readonly string[]) {}
+
+  /** A main-frame navigation to another document started. */
+  started(url: string): 'ok' | 'close' {
+    return this.#check(url);
+  }
+
+  /** A main-frame document committed. 'show' means: set the title, then show the window. */
+  committed(url: string): 'ok' | 'show' | 'close' {
+    const r = this.#check(url);
+    this.#first = false;
+    if (r === 'close' || this.state === 'shown' || !this.#allowed(url)) return r;
+    this.state = 'shown';
+    return 'show';
+  }
+
+  /** Nothing valid committed in time. */
+  timedOut(): 'ok' | 'close' {
+    return this.state === 'waiting' ? this.#close() : 'ok';
+  }
+
+  #allowed(url: string) {
+    return navigationAllowed({ url, kind: 'popup', sourceHosts: this.sourceHosts });
+  }
+  #close(): 'close' {
+    this.state = 'closed';
+    return 'close';
+  }
+  #check(url: string): 'ok' | 'close' {
+    if (this.state === 'closed') return 'close';
+    if (this.#allowed(url)) return 'ok';
+    // The window's very first empty document, while nobody can see it. Any commit ends that.
+    if (this.#first && this.state === 'waiting' && (url === '' || url === 'about:blank')) return 'ok';
+    return this.#close();
+  }
+}
+
+/** How long a sign-in popup may stay hidden before it is thrown away (NM-A01). */
+export const POPUP_TIMEOUT_MS = 15_000;
+
+/**
+ * The host of the page that asked for a sign-in popup, for the confirmation dialog, or '' when it
+ * isn't one of the source's own https pages or can't be told (NM-A01). `referrer` comes from the
+ * window-open request and names the frame that called window.open(), so an ad's iframe shows up as
+ * the ad's host; a frame that hides its referrer counts as untrusted.
+ */
+export function askingHost(referrer: string | undefined, sourceHosts: readonly string[]): string {
+  const host = httpsHost(referrer ?? '');
+  return onHosts(host, sourceHosts) ? host : '';
+}
+
+/**
+ * The https version of a plain http URL on the source's own hosts, or null for anything else (NM-A03).
+ * A link or redirect to http:// on the source's site loads this instead.
+ */
+export function httpsUpgrade(url: string, sourceHosts: readonly string[]): string | null {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' || u.username || u.password || u.port) return null;
+    if (!onHosts(u.hostname.toLowerCase(), sourceHosts)) return null;
+    u.protocol = 'https:';
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+/** Allows `max` events per `windowMs`; used so an https page that redirects back to http can't loop (NM-A03). */
+export class RateLimit {
+  #times: number[] = [];
+  constructor(
+    private readonly max: number,
+    private readonly windowMs: number
+  ) {}
+  allow(now: number): boolean {
+    this.#times = this.#times.filter((t) => now - t < this.windowMs);
+    if (this.#times.length >= this.max) return false;
+    this.#times.push(now);
+    return true;
+  }
 }
 
 /**

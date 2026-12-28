@@ -360,3 +360,78 @@ test('theme keeps video players see-through and fixes the Bloomberg logo', () =>
   assert.match(js, /\.video-js \.vjs-text-track-display[^{]*\{ background-color: transparent !important/);
   assert.match(js, /url: \['bloomberg\.com'\]/);
 });
+
+test('headlines: reader callouts and newsletter links are never listed or alerted', () => {
+  const { isGeneric } = dist('scoring.js');
+  for (const h of ['New Yorkers: Tell Us How You Pay for Your Life in the City', 'Tell us about your commute', 'Lost your job this year? We want to hear from you', 'Catch up on the day’s biggest stories']) assert.ok(isGeneric({ headline: h }), h);
+  for (const h of ['What Trump’s Tariffs Tell Us About His Second Term', 'The Data Tell Us Inflation Is Falling', 'Fed Cuts Rates by Half a Point']) assert.ok(!isGeneric({ headline: h }), h);
+  assert.match(require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'watcher.ts'), 'utf8'), /!s\.opinion && !isGeneric\(s\)\)/);
+});
+
+test('headlines: "fed", "apple", "meta" and "intel" as ordinary words are not the Fed or companies', () => {
+  const { keywordHits } = dist('scoring.js');
+  const { classify } = dist('topics.js');
+  const { keywords } = require('../default-config.json');
+  for (const h of ['Residents are fed up with the noise', 'New Yorkers Are Fed Up With Traffic', 'Volunteers fed thousands on Christmas']) {
+    assert.deepEqual(keywordHits(h, keywords), [], h);
+    assert.equal(classify(h, '', 'https://www.nytimes.com/2026/12/28/nyregion/x.html').topic, 'other', h);
+  }
+  assert.equal(keywordHits('Fed Holds Rates Steady', keywords)[0].word, 'Fed');
+  assert.equal(classify('Fed Holds Rates Steady', '', 'https://x.example/a').topic, 'economy');
+  assert.equal(classify('The best apple pie in town', '', 'https://x.example/a').topic, 'other');
+  assert.equal(classify('Apple Unveils a Cheaper Laptop', '', 'https://x.example/a').topic, 'companies');
+});
+
+test('headlines: labels and photo credits inside a link are not the headline', () => {
+  const { cleanHeadline } = dist('textClean.js');
+  const is = (raw, headline, opinion = false) => assert.deepEqual(cleanHeadline(raw), { headline, opinion }, raw);
+  is('opinion content. The FT View. The twisted victory of globalisation', 'The twisted victory of globalisation', true);
+  is('opinion content.', '', true);
+  is('FT Investigations. Leak of 15mn files exposes systemic failures at bank', 'Leak of 15mn files exposes systemic failures at bank');
+  is('EXCLUSIVE OpenAI Trails Internal Targets', 'OpenAI Trails Internal Targets');
+  is('Exclusive | Nvidia Board Warned of Losses', 'Nvidia Board Warned of Losses');
+  is('Chris Ratcliffe/Bloomberg', '');
+  for (const h of ['Exclusive clubs are booming in New York', 'Lex Greensill faces new inquiry', 'Opinion content is growing on YouTube', 'AI/Bloomberg terminals: a love story']) is(h, h);
+  const { sanitizeExtraction } = dist('sources/sanitize.js');
+  const source = { id: 'ft', hosts: ['ft.com'], articlePattern: '/content/', excludePattern: '', maxHeadlines: 60 };
+  const link = (n) => `https://www.ft.com/content/${n}`;
+  const out = sanitizeExtraction({ headlines: [{ headline: 'opinion content.', url: link('a') }, { headline: 'opinion content. Lex. Hydration break takes off', url: link('b') }] }, source).headlines;
+  assert.deepEqual(out.map((h) => [h.headline, h.opinion]), [['Hydration break takes off', true]]);
+});
+
+test('scoring: a story leading one paper with nothing else behind it never reaches the alert threshold', () => {
+  const c = cfg();
+  const score = (over, related = []) => {
+    const s = story({ headline: 'The Blue Goo Causing Flight School Planes to Lose Power in Midair', dek: '', ...over });
+    scoring.scoreStory(s, { ctx: ctxFor([s]), related }, c, NOW);
+    return s;
+  };
+  for (const topStreak of [1, 3, 30]) for (const minutes of [5, 30, 120]) {
+    const s = score({ topStreak, firstSeen: NOW - minutes * 60_000 });
+    assert.ok(s.score < c.alertThreshold, `${topStreak} checks, ${minutes} min: ${s.signals}`);
+  }
+  const lead = { topStreak: 3, firstSeen: NOW - 30 * 60_000 };
+  assert.ok(score(lead, [story({ id: 'ft', sourceId: 'ft' })]).score >= c.alertThreshold, 'another paper covering it is enough');
+  assert.ok(score({ ...lead, breaking: true }).score >= c.alertThreshold, 'so is a "Breaking" label');
+});
+
+test('quit: with no sources turned on, the app still quits (the second quit waits for a later turn)', async () => {
+  const { loadMain, event } = require('./helpers/electron-stub');
+  const m = await loadMain({ config: { sources: { enabled: [], custom: [] } } });
+  try {
+    let quits = 0;
+    m.app.quit = () => void quits++;
+    const e = event();
+    m.app.emit('will-quit', e);
+    assert.ok(e.defaultPrevented);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    assert.equal(quits, 0, 'Electron ignores a quit from inside will-quit');
+    await m.settle();
+    assert.equal(quits, 1);
+    const again = event();
+    m.app.emit('will-quit', again);
+    assert.ok(!again.defaultPrevented);
+  } finally {
+    m.close();
+  }
+});

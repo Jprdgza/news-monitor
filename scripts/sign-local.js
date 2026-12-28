@@ -24,8 +24,10 @@ function identity() {
   }
 }
 
-function signApp(app) {
+function signApp(app, pin) {
   const id = identity();
+  // A build that expects a certificate it isn't signed with would refuse to start (NM-A08).
+  if (pin && pin.certificate && pin.certificate !== id) throw new Error('sign-local: the signing certificate changed since this build was pinned; build again');
   if (!id) {
     console.log(`sign-local: no "${NAME}" certificate; keeping the ad-hoc signature.`);
     return;
@@ -40,7 +42,9 @@ function signApp(app) {
   const frameworks = path.join(app, 'Contents', 'Frameworks');
   for (const item of fs.readdirSync(frameworks)) sign(path.join(frameworks, item), true);
   sign(app, false);
-  execFileSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
+  // The very check the app runs at launch.
+  const { bundleCheckArgs } = require('../dist/main/securityCore.js');
+  execFileSync('codesign', bundleCheckArgs(app, pin), { stdio: 'inherit' });
   // codesign -dv prints to stderr; the flags line reads e.g. "flags=0x10000(runtime)".
   const shown = spawnSync('codesign', ['-dv', app], { encoding: 'utf8' }).stderr || '';
   if (!/flags=0x[0-9a-f]+\([^)]*runtime/.test(shown)) throw new Error('sign-local: the app is not signed with the hardened runtime');
@@ -50,10 +54,12 @@ function signApp(app) {
 // electron-builder `afterSign` hook: runs after packaging and before the DMG/zip is made.
 exports.default = async function afterSign(context) {
   if (context.electronPlatformName !== 'darwin') return;
-  signApp(path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`));
+  signApp(path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`), require('./pin-signing').currentPin());
 };
+
+exports.identity = identity;
 
 // Or run directly on an already-packaged app: node scripts/sign-local.js [path/to/App.app]
 if (require.main === module) {
-  signApp(process.argv[2] || path.join(__dirname, '..', 'release', `mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}`, 'News Monitor.app'));
+  signApp(process.argv[2] || path.join(__dirname, '..', 'release', `mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}`, 'News Monitor.app'), require('./pin-signing').currentPin());
 }

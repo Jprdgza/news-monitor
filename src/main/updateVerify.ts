@@ -6,6 +6,9 @@ import crypto from 'node:crypto';
 
 export const SIGNATURE_SUFFIX = '.sig';
 
+/** The only DMG name a release may use for this version and processor (NM-A07). scripts/sign-release.js has the same rule. */
+export const dmgName = (version: string, arch: string) => `News-Monitor-${version}-${arch === 'arm64' ? 'arm64' : 'x64'}.dmg`;
+
 export function updateMessage(version: string, fileName: string, sha256Hex: string): Buffer {
   return Buffer.from(`news-monitor-update-v1\n${version}\n${fileName}\n${sha256Hex}\n`, 'utf8');
 }

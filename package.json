@@ -1,7 +1,7 @@
 {
   "name": "news-monitor",
   "productName": "News Monitor",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "A macOS menu bar app that watches the front pages of the papers you subscribe to and tells you when something big happens.",
   "main": "dist/main/main.js",
   "private": true,
@@ -12,7 +12,7 @@
     "debug": "npm run build && electron . --dry-run",
     "icons": "electron scripts/make-icons.js",
     "pack": "npm run build && electron-builder --mac --dir",
-    "dist": "npm run build && electron-builder --mac dmg zip --arm64 --x64",
+    "dist": "node scripts/check-electron.js && npm run build && electron-builder --mac dmg zip --arm64 --x64",
     "setup": "npm ci && node node_modules/electron/install.js",
     "test": "npm run build && node --test test/*.test.js",
     "check-sources": "npm run build && electron . --check-sources"
@@ -51,8 +51,10 @@
       "enableNodeCliInspectArguments": false,
       "onlyLoadAppFromAsar": true,
       "enableCookieEncryption": true,
-      "enableEmbeddedAsarIntegrityValidation": true
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "grantFileProtocolExtraPrivileges": false
     },
+    "beforePack": "scripts/pin-signing.js",
     "afterSign": "scripts/sign-local.js",
     "copyright": "Copyright © 2026 Jprdgza",
     "dmg": {
@@ -80,7 +82,7 @@
   "devDependencies": {
     "@types/node": "^26.6.6",
     "darkreader": "^4.9.135",
-    "electron": "45.6.1",
+    "electron": "45.8.2",
     "electron-builder": "^26.18.0",
     "typescript": "^7.0.2"
   },
@@ -97,6 +99,8 @@
     "cross-spawn@^7.0.0": "^7.1.2",
     "tar@^7.0.0": "^8.1.3",
     "@electron/asar@^3.0.0": "^4.3.4",
-    "rimraf@^2.0.0": "^6.1.4"
+    "rimraf@^2.0.0": "^6.1.4",
+    "plist@^3.0.0": "^5.2.2",
+    "semver@^7.0.0": "^7.8.6"
   }
 }

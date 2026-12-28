@@ -29,7 +29,7 @@ export const SCOPE_OF: Record<Topic, Scope> = {
 
 const LEXICON: Record<Exclude<Topic, 'other'>, RegExp> = {
   economy:
-    /\b(fed|federal reserve|fomc|inflation|cpi|ppi|gdp|recession|jobs report|payrolls|unemployment|jobless|interest rates?|rate (cut|hike)s?|central bank|ecb|bank of (japan|england)|boj|treasur(y|ies)|deficit|debt ceiling|economy|economic|economists?|consumer (spending|confidence|prices)|wages|tariffs?|trade (war|deal|pact|deficit)|housing market|mortgage rates?|imf|world bank|dollar|yuan|yen|euro\b|currenc(y|ies))\b/i,
+    /\b(federal reserve|fomc|inflation|cpi|ppi|gdp|recession|jobs report|payrolls|unemployment|jobless|interest rates?|rate (cut|hike)s?|central bank|ecb|bank of (japan|england)|boj|treasur(y|ies)|deficit|debt ceiling|economy|economic|economists?|consumer (spending|confidence|prices)|wages|tariffs?|trade (war|deal|pact|deficit)|housing market|mortgage rates?|imf|world bank|dollar|yuan|yen|euro\b|currenc(y|ies))\b/i,
   markets:
     /\b(stocks?|shares|s&p|nasdaq|dow jones|the dow|wall street|bonds?|yields?|treasury yields|oil prices?|crude|brent|gold|bitcoin|crypto|selloff|sell-off|rally|bear market|bull market|market rout|volatility|vix|futures|commodit(y|ies)|ipo market|investors?|hedge funds?|private credit|private equity)\b/i,
   geopolitics:
@@ -37,12 +37,19 @@ const LEXICON: Record<Exclude<Topic, 'other'>, RegExp> = {
   policy:
     /\b(pentagon|army|navy|defense secretary|hegseth|nominee|nomination|confirmation hearing|speaker|democrats?|republicans?|gop|trump administration|congress|senate|house (republicans|democrats|speaker)|white house|supreme court|justice department|doj|regulators?|regulation|legislation|bill|executive order|administration|election|campaign|governor|lawmakers|shutdown|impeach\w*|indict\w*|ftc|sec\b|antitrust|fda|irs)\b/i,
   companies:
-    /\b(earnings|quarterly|revenue|profit|guidance|ceo|chief executive|cfo|board|layoffs?|job cuts|merger|acquisitions?|acquires?|takeover|buyout|deal to buy|ipo|start-?ups?|bankruptcy|chapter 11|shareholders?|activist investor|valuation|lawsuit|settlement|recall|nvidia|apple|microsoft|alphabet|google|amazon|meta|tesla|openai|anthropic|berkshire|jpmorgan|goldman|boeing|walmart|exxon|chevron|pfizer|disney|netflix|intel|amd|tsmc|samsung|spacex)\b/i,
+    /\b(earnings|quarterly|revenue|profit|guidance|ceo|chief executive|cfo|board|layoffs?|job cuts|merger|acquisitions?|acquires?|takeover|buyout|deal to buy|ipo|start-?ups?|bankruptcy|chapter 11|shareholders?|activist investor|valuation|lawsuit|settlement|recall|nvidia|microsoft|alphabet|google|amazon|tesla|openai|anthropic|berkshire|jpmorgan|goldman|boeing|walmart|exxon|chevron|pfizer|disney|netflix|amd|tsmc|samsung|spacex)\b/i,
   tech:
     /\b(ai|a\.i\.|artificial intelligence|chips?|semiconductors?|data centers?|software|cloud|cyber\w*|hack(ers?|ed)?|app|smartphones?|iphone|robot\w*|self-driving|autonomous|quantum|tech(nology)?|silicon valley|social media|algorithm)\b/i,
   industries:
     /\b(banks?|banking|insurers?|airlines?|automakers?|car ?makers?|evs?|electric vehicles?|retail(ers)?|real estate|commercial property|oil (companies|producers)|energy|utilit(y|ies)|power grid|pharma\w*|drugmakers?|biotech|hospitals?|health insurers?|media|hollywood|shipping|railroads?|farm(ers|ing)?|agricultur\w*|mining|steel|defense contractors?)\b/i,
 };
+
+// Names that are ordinary words in lower case ("fed up", "apple pie", "gathered intel").
+const NAMES: Partial<Record<Topic, RegExp>> = {
+  economy: /\b(?:Fed(?! [Uu]p\b)|FED)\b/,
+  companies: /\b(?:Apple|Meta|Intel)\b/,
+};
+const mentions = (t: Exclude<Topic, 'other'>, text: string) => LEXICON[t].test(text) || !!NAMES[t]?.test(text);
 
 // URL section → topic. Specific sections are trusted over headline words; a generic
 // "business" section only decides when the headline itself doesn't say.
@@ -68,7 +75,7 @@ export interface TopicResult {
 
 export function classify(headline: string, dek: string, url: string): TopicResult {
   const text = `${headline} ${dek}`;
-  const tags = (Object.keys(LEXICON) as Exclude<Topic, 'other'>[]).filter((t) => LEXICON[t].test(text));
+  const tags = (Object.keys(LEXICON) as Exclude<Topic, 'other'>[]).filter((t) => mentions(t, text));
   let topic: Topic | undefined;
   for (const [re, t] of SECTION_HINTS) if (re.test(url)) {
     topic = t;
@@ -76,7 +83,7 @@ export function classify(headline: string, dek: string, url: string): TopicResul
   }
   if (!topic && OFF_TOPIC.test(url)) topic = 'other';
   // Headline words beat dek words: check the lexicon on the headline alone first.
-  topic ??= (Object.keys(LEXICON) as Exclude<Topic, 'other'>[]).find((t) => LEXICON[t].test(headline));
+  topic ??= (Object.keys(LEXICON) as Exclude<Topic, 'other'>[]).find((t) => mentions(t, headline));
   if (!topic && HEALTH.test(headline)) topic = 'other';
   if (!topic) for (const [re, t] of WEAK_HINTS) if (re.test(url)) topic = t;
   topic ??= tags[0] ?? 'other';

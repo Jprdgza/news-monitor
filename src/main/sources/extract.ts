@@ -50,11 +50,17 @@ export function extractFrontPage(opts: ExtractOptions) {
     }
   };
 
+  // Text only screen readers get ("opinion content."), clipped to about a pixel: never the headline itself.
+  const readerOnly = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    return (r.width <= 2 || r.height <= 2) && getComputedStyle(el).display !== 'contents';
+  };
+
   // Innermost text blocks inside an element.
   const textBlocks = (root: Element) => {
     const blocks: { el: Element; text: string; size: number }[] = [];
     root.querySelectorAll('h1,h2,h3,h4,h5,p,span,div').forEach((el) => {
-      if (el.querySelector('h1,h2,h3,h4,h5,p,div')) return;
+      if (el.querySelector('h1,h2,h3,h4,h5,p,div') || readerOnly(el)) return;
       const text = clean((el as HTMLElement).innerText);
       if (text.length >= 10) blocks.push({ el, text, size: fontOf(el) });
     });

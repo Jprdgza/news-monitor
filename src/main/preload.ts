@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('api', {
   getConfig: invoke('getConfig'),
   getDefaults: invoke('getDefaults'),
   saveConfig: invoke('saveConfig'),
+  clearSource: invoke('clearSource'),
   listSources: invoke('listSources'),
   resetPrefs: invoke('resetPrefs'),
   themeOptions: invoke('themeOptions'),

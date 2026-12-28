@@ -60,9 +60,11 @@ function compile(keywords: Record<string, string[]>): CompiledKeywords {
     c = Object.entries(keywords).map(([category, words]) => ({
       category,
       words: words.map((w) => {
-        // All-caps short keywords (CPI, IPO, OPEC) are matched case-sensitively.
-        const caseSensitive = w.length <= 5 && w === w.toUpperCase() && /[A-Z]/.test(w);
-        return { word: w, re: new RegExp(`(^|[^A-Za-z])${escapeRe(w)}($|[^A-Za-z])`, caseSensitive ? '' : 'i') };
+        // All-caps short keywords (CPI, IPO, OPEC) are matched case-sensitively, and so is "Fed",
+        // which is also a verb ("fed the crowd", "Fed Up With Traffic").
+        const fed = w === 'Fed';
+        const caseSensitive = fed || (w.length <= 5 && w === w.toUpperCase() && /[A-Z]/.test(w));
+        return { word: w, re: new RegExp(`(^|[^A-Za-z])${escapeRe(w)}${fed ? '(?! [Uu]p\\b)' : ''}($|[^A-Za-z])`, caseSensitive ? '' : 'i') };
       }),
     }));
     compiledCache.set(keywords, c);
@@ -83,8 +85,12 @@ export function keywordHits(text: string, keywords: Record<string, string[]>): {
 const ROUTINE_LIVE = /(live markets|stock market today|stock-market-today|markets? (live|wrap)|dow jones today|stocks? (live|today)|live updates: stocks|morning briefing|evening briefing|the latest:)/i;
 const GENERIC = /^(catch up on|today[’']s (biggest|top) stories|the morning|the evening|your (morning|evening) briefing|what to know|read the)/i;
 
+/** Requests to readers, which aren't news: "New Yorkers: Tell Us How You Pay for Your Life in the City". */
+const CALLOUT = /^tell us\b|[:.?!] tell us\b|\b(we want to hear from you|share your (story|stories|experiences?|thoughts) with us)\b/i;
+
 export const isRoutine = (s: { headline: string; url: string }) => ROUTINE_LIVE.test(s.headline) || ROUTINE_LIVE.test(s.url);
-export const isGeneric = (s: { headline: string }) => GENERIC.test(s.headline);
+/** Newsletter links and reader callouts: never listed, matched with other stories or alerted. */
+export const isGeneric = (s: { headline: string }) => GENERIC.test(s.headline) || CALLOUT.test(s.headline);
 const wordCount = (t: string) => t.split(/\s+/).filter(Boolean).length;
 
 function fontShare(story: ScoredStory, ctx: PageContext): number {
@@ -165,8 +171,11 @@ export function scoreStory(story: ScoredStory, input: ScoreInput, cfg: Config, n
 
   if (story.breaking) add(w.breaking, '"Breaking" label');
   else if (story.live && !routine && ageH <= w.liveMaxAgeHours) add(w.liveOrBreaking, 'new live coverage');
-  if (top && ageH <= 0.75 && !routine) add(w.freshAtTop, 'just landed near the top');
-  if (story.topStreak >= w.persistenceChecks) add(w.persistence, `in top slots for ${story.topStreak} checks`);
+  // One or the other: with both, a feature that leads a single paper for half an hour reached the
+  // alert threshold with no other paper covering it and no keyword.
+  const fresh = top && ageH <= 0.75 && !routine;
+  if (fresh) add(w.freshAtTop, 'just landed near the top');
+  else if (story.topStreak >= w.persistenceChecks) add(w.persistence, `in top slots for ${story.topStreak} checks`);
 
   const hits = keywordHits(`${story.headline} ${story.dek}`, cfg.keywords);
   if (hits.length) add(Math.min(w.keywordMax, hits.length * w.keywordPerCategory), `keywords: ${hits.map((h) => `${h.word} (${h.category})`).join(', ')}`);

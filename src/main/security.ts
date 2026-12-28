@@ -9,8 +9,8 @@
 //   turned off or any other Chromium switch that would expose every session: packaged builds accept
 //   only the app's own flags and exit on anything else.
 // - Phishing through popups: a page (or an ad inside it) opening a window that only looks like a
-//   sign-in page. Popups are limited to a short list of identity providers, and their title bar
-//   always shows the real host.
+//   sign-in page. Popups are limited to a short list of identity providers, stay hidden until the
+//   provider's page has loaded, and their title bar always shows the real host.
 // - Losing a fresh login: cookies are flushed to disk after sign-in windows close, after
 //   navigation, and before quitting.
 import { app, type BrowserWindow, type Session } from 'electron';
@@ -18,10 +18,12 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './log';
-import { cookieMigrationAfterFailure, DANGEROUS_SWITCHES, unexpectedLaunchArg } from './securityCore';
+import { bundleCheckArgs, checkBundle, cookieMigrationAfterFailure, DANGEROUS_SWITCHES, navigationAllowed, POPUP_TIMEOUT_MS, PopupGuard, tlsKeyLogRequested, unexpectedLaunchArg, type BundleCheck, type BundleRun } from './securityCore';
+import { SIGNING_PIN } from './signingPin';
 
 /**
- * Exit at once if a packaged build was started with anything but its own flags (NM-01).
+ * Exit at once if a packaged build was started with anything but its own flags (NM-01), or with TLS key
+ * logging on (NM-A09).
  * Call before anything else, so Chromium never acts on a proxy, certificate or debugging switch.
  */
 export function refuseUnexpectedSwitches() {
@@ -31,32 +33,39 @@ export function refuseUnexpectedSwitches() {
     console.error('News Monitor only accepts --dry-run, --once, --check-sources and --test-notification.');
     app.exit(1);
   }
+  if (tlsKeyLogRequested(process.env)) {
+    console.error('News Monitor does not start with SSLKEYLOGFILE set: it would write the keys to your signed-in connections to a file.');
+    app.exit(1);
+  }
 }
 
 /**
- * Is the installed bundle still exactly as signed (NM-37)? The app runs with library validation off
- * (an ad-hoc or self-signed build can't load Electron's frameworks otherwise), and the installed copy
- * is owned by the user, so code running as the user could swap a framework inside it. A packaged
- * build checks its own bundle with `codesign --verify --deep --strict` before any site session opens.
- * It can't stop a library that already loaded into this launch (that code runs first and could read
- * the Keychain itself), but the app refuses to go on with a modified bundle. Dev runs skip it.
- * Resolves true when the bundle verifies, or when codesign itself can't run (logged), so a missing
- * tool never locks the user out.
+ * Is the installed bundle still as signed, by the certificate this build was made with (NM-37, NM-A08)?
+ * The app runs with library validation off (an ad hoc or self-signed build can't load Electron's
+ * frameworks otherwise), and the installed copy is owned by the user. A packaged build checks its own
+ * bundle with codesign before any site session opens; dev runs skip it.
+ *
+ * This catches accidents and simple tampering: a broken update, a swapped file, a bundle signed again by
+ * someone else. It does not stop a determined program running as the user, which could replace this
+ * check along with the rest of the app, or load before it.
  */
-export function verifyOwnBundle(): Promise<boolean> {
-  if (!app.isPackaged || process.platform !== 'darwin') return Promise.resolve(true);
+export function verifyOwnBundle(): Promise<BundleCheck> {
+  if (!app.isPackaged || process.platform !== 'darwin') return Promise.resolve('ok');
   const bundle = path.resolve(process.execPath, '..', '..', '..');
-  return new Promise((resolve) => {
-    execFile('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle], { timeout: 20_000 }, (err) => {
-      if (!err) return resolve(true);
-      const e = err as NodeJS.ErrnoException & { killed?: boolean; code?: number | string };
-      if (e.killed || typeof e.code === 'string') {
-        log.warn(`Couldn't check the app's own signature (${e.killed ? 'timed out' : e.code}); continuing`);
-        return resolve(true);
-      }
-      log.error('The app bundle no longer matches its signature');
-      resolve(false);
+  if (!SIGNING_PIN.certificate) log.info('This build has no signing certificate to check for (ad hoc signature)');
+  const args = bundleCheckArgs(bundle, SIGNING_PIN);
+  const run = (timeout: number) =>
+    new Promise<BundleRun>((resolve) => {
+      execFile('/usr/bin/codesign', args, { timeout }, (err) => {
+        const e = err as (NodeJS.ErrnoException & { killed?: boolean; code?: number | string }) | null;
+        if (!e) return resolve('pass');
+        resolve(e.killed ? 'timeout' : typeof e.code === 'string' ? 'missing' : 'fail');
+      });
     });
+  return checkBundle(run, log.warn).then((r) => {
+    if (r === 'changed') log.error('The app bundle no longer matches its signature');
+    if (r === 'unchecked') log.error("The app's own signature couldn't be checked in time");
+    return r;
   });
 }
 
@@ -66,29 +75,80 @@ export { isIdentityProvider } from './securityCore';
 export const POPUP_OPTIONS = {
   width: 520,
   height: 720,
+  // Hidden until the provider's own page has loaded (NM-A01); see PopupGuard and guardPopup.
+  show: false,
+  // Said out loud, so a page's window.open() features can't hide the title bar with the real host.
+  frame: true,
+  titleBarStyle: 'default' as const,
+  transparent: false,
+  fullscreen: false,
+  kiosk: false,
+  alwaysOnTop: false,
   minimizable: false,
   autoHideMenuBar: true,
-  webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app?.isPackaged },
+  webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, disableDialogs: true, spellcheck: false, devTools: !app?.isPackaged },
 };
 
-/** Show the real host (and whether it's secure) in a sign-in popup's title, whatever the page sets. */
-export function labelPopup(child: BrowserWindow, onClosed: () => void) {
+const OPENING = 'Opening sign-in…'; // only ever set while the window is hidden
+
+/**
+ * Show a sign-in popup only once an allowed page has committed in it, always titled with that page's
+ * real host, and close it as soon as its main frame goes anywhere else (NM-33, NM-A01). Closing uses
+ * destroy(), because a page's beforeunload handler could hold up close().
+ */
+export function guardPopup(child: BrowserWindow, hosts: readonly string[], onClosed: () => void) {
   const wc = child.webContents;
-  const label = () => {
+  const guard = new PopupGuard(hosts);
+  let shownHost = '';
+  let closing = false;
+  const setTitle = () => child.setTitle(shownHost ? `🔒 ${shownHost}` : OPENING);
+  const close = (url: string) => {
+    if (closing || child.isDestroyed()) return;
+    closing = true;
+    let host = '';
     try {
-      const u = new URL(wc.getURL());
-      return u.protocol === 'https:' ? `🔒 ${u.hostname}` : `⚠️ Not secure — ${u.hostname}`;
+      host = new URL(url).hostname;
     } catch {
-      return 'Sign in';
+      /* logged without a host */
     }
+    log.info(`Closed a sign-in window that tried to go to ${host || 'another page'}`);
+    child.hide();
+    setImmediate(() => !child.isDestroyed() && child.destroy());
   };
+  const refuse = (e: Electron.Event, url: string, isMainFrame: boolean) => {
+    if (!isMainFrame || navigationAllowed({ url, kind: 'popup', sourceHosts: hosts })) return;
+    e.preventDefault();
+    guard.state = 'closed';
+    close(url);
+  };
+  wc.on('will-navigate', (e) => refuse(e, e.url, true));
+  wc.on('will-frame-navigate', (e) => refuse(e, e.url, e.isMainFrame));
+  wc.on('will-redirect', (e) => refuse(e, e.url, e.isMainFrame));
+  // about:blank and blob: documents commit without the events above.
+  wc.on('did-start-navigation', (e) => {
+    if (e.isMainFrame && !e.isSameDocument && guard.started(e.url) === 'close') close(e.url);
+  });
+  wc.on('did-navigate', (_e, url) => {
+    const next = guard.committed(url);
+    if (closing || next === 'close') return close(url);
+    if (navigationAllowed({ url, kind: 'popup', sourceHosts: hosts })) shownHost = new URL(url).hostname;
+    setTitle();
+    if (next === 'show') child.show();
+  });
   wc.on('page-title-updated', (e) => {
     e.preventDefault();
-    child.setTitle(label());
+    setTitle();
   });
-  wc.on('did-navigate', () => child.setTitle(label()));
-  child.setTitle(label());
-  child.on('closed', onClosed);
+  setTitle();
+  const timer = setTimeout(() => {
+    if (guard.timedOut() !== 'close' || child.isDestroyed()) return;
+    log.info('Closed a sign-in window that never loaded its page');
+    child.destroy();
+  }, POPUP_TIMEOUT_MS);
+  child.on('closed', () => {
+    clearTimeout(timer);
+    onClosed();
+  });
 }
 
 /** Write cookies to disk now (Chromium otherwise batches writes for up to 30 seconds). */

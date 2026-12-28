@@ -45,6 +45,8 @@ this repo and is never committed.
 
 ## Every release
 
+Empty `release/` first (move it to the Trash), so no DMG from an older version is left in it. Then:
+
 ```sh
 npm run dist
 security find-generic-password -a "$USER" -s news-monitor-update-signing-key -w | node scripts/sign-release.js release/*.dmg
@@ -52,6 +54,15 @@ security find-generic-password -a "$USER" -s news-monitor-update-signing-key -w 
 
 Upload each `.dmg` **and** its `.dmg.sig` to the GitHub release. The script refuses to sign if your
 Keychain key doesn't match the public key in the app, and it signs the version from `package.json`.
+It also refuses any DMG that isn't named `News-Monitor-<that version>-arm64.dmg` or `-x64.dmg`, and then signs
+nothing at all. The app applies the same rule: it only downloads the DMG named after the release's own version.
+
+Then put the new SHA-256 sums in the README's download table and in the release notes, for people installing
+for the first time (they have no app yet to check the signature):
+
+```sh
+shasum -a 256 release/*.dmg
+```
 
 ## What changes for users
 

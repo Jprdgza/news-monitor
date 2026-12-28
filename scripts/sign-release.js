@@ -19,6 +19,20 @@ function updateMessage(version, fileName, sha256Hex) {
   return Buffer.from(`news-monitor-update-v1\n${version}\n${fileName}\n${sha256Hex}\n`, 'utf8');
 }
 
+/** Same rule as src/main/updateVerify.ts. */
+const dmgName = (version, arch) => `News-Monitor-${version}-${arch === 'arm64' ? 'arm64' : 'x64'}.dmg`;
+
+/**
+ * Refuse unless every file is one of this version's two DMGs (NM-A07). The signature vouches for
+ * package.json's version, so signing a DMG left over in release/ from an older build would let it pass
+ * as the new release.
+ */
+function checkNames(files, version) {
+  const expected = ['arm64', 'x64'].map((a) => dmgName(version, a));
+  const wrong = files.map((f) => path.basename(f)).filter((n) => !expected.includes(n));
+  if (wrong.length) throw new Error(`Not a DMG of version ${version}: ${wrong.join(', ')}. Nothing was signed. Empty release/ and build again.`);
+}
+
 function privateKeyFrom(text) {
   const t = text.trim();
   if (!t) throw new Error('No private key on stdin.');
@@ -52,10 +66,11 @@ function main(argv, stdinText) {
   }
   const files = argv.filter((a) => a.endsWith('.dmg'));
   if (!files.length) throw new Error('Usage: ... | node scripts/sign-release.js release/*.dmg');
+  const version = require(path.join(ROOT, 'package.json')).version;
+  checkNames(files, version);
   const embedded = embeddedPublicKey();
   if (!embedded) throw new Error('src/main/updateKey.ts has no public key yet. Paste the output of --public-key there first.');
   if (embedded !== publicPem(privateKey)) throw new Error('This private key does not match the public key in src/main/updateKey.ts.');
-  const version = require(path.join(ROOT, 'package.json')).version;
   for (const file of files) {
     fs.writeFileSync(file + '.sig', signFile(file, version, privateKey) + '\n');
     console.log(`Signed ${path.basename(file)} for version ${version}`);
@@ -63,7 +78,7 @@ function main(argv, stdinText) {
   return 0;
 }
 
-module.exports = { updateMessage, privateKeyFrom, publicPem, signFile, embeddedPublicKey };
+module.exports = { main, checkNames, dmgName, updateMessage, privateKeyFrom, publicPem, signFile, embeddedPublicKey };
 
 if (require.main === module) {
   if (process.stdin.isTTY) {

@@ -31,6 +31,7 @@ export async function runInHiddenPage<T>(
       webgl: false,
       spellcheck: false,
       autoplayPolicy: 'document-user-activation-required',
+      disableDialogs: true, // no alert() from a page nobody can see (NM-A04)
       devTools: !app.isPackaged, // NM-25
     },
   });

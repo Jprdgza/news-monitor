@@ -230,7 +230,8 @@ async function renderSettings() {
         <span><span class="name"><span class="swatch" data-color="${esc(s.color)}"></span>${esc(s.name)}</span><small>${esc(status)}${s.custom ? ' · custom' : ''}</small></span>
         <span class="tools">
           <label title="Use the reading theme on this site" ${t.enabled || Object.keys(t.perSource).length ? '' : 'hidden'}><input type="checkbox" name="theme:${esc(s.id)}" ${themed ? 'checked' : ''}>Theme</label>
-          ${s.custom ? `<button type="button" class="link-btn" data-remove="${esc(s.id)}">Remove</button>` : ''}
+          ${s.custom ? `<button type="button" class="link-btn" data-remove="${esc(s.id)}" title="Remove this source, sign out and clear its data">Remove</button>` : ''}
+          <button type="button" class="link-btn" data-signout="${esc(s.id)}" title="Sign out and clear the data ${esc(s.name)} keeps on this Mac">${s.requiresLogin ? 'Sign out' : 'Clear data'}</button>
           <input type="checkbox" class="switch" name="src:${esc(s.id)}" ${on ? 'checked' : ''} title="Check this front page">
         </span>
       </div>`;
@@ -353,6 +354,11 @@ async function renderSettings() {
       editing.sources.enabled = editing.sources.enabled.filter((x: string) => x !== id);
       await api.saveConfig(collect());
       renderSettings();
+    })
+  );
+  form.querySelectorAll<HTMLElement>('[data-signout]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      if (await api.clearSource(b.dataset.signout!)) flash('Signed out and cleared');
     })
   );
   $('add-btn').onclick = addSource;

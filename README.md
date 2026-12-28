@@ -31,11 +31,24 @@ The app isn't notarized by Apple (that needs a paid developer account), so macOS
 1. Open News Monitor. When macOS says it can't verify the app, click **Done**.
 2. Go to **System Settings → Privacy & Security**, scroll down to *"News Monitor" was blocked*, and click **Open Anyway**.
 
-You only do this once per download. Or, in Terminal: `xattr -dr com.apple.quarantine "/Applications/News Monitor.app"`.
+You only do this once per download. macOS asks because it can't tell who made the app, so for a first install check the file yourself before you open it. In Terminal:
+
+```sh
+shasum -a 256 ~/Downloads/News-Monitor-*.dmg
+```
+
+The result must match the SHA-256 shown next to that file on the [Releases](https://github.com/Jprdgza/news-monitor/releases/latest) page. For version 1.0.8:
+
+| File | SHA-256 |
+| --- | --- |
+| `News-Monitor-1.0.8-arm64.dmg` | `cfa8b6afd4e875efb87de59247dee74e5530da5a6b5a177789e64cdad5e7a220` |
+| `News-Monitor-1.0.8-x64.dmg` | `25f49c6a67a227b015e0a56431d1167c98f207359f4839d1ab227b9f7f05a65d` |
+
+If it doesn't match, delete the file. Later updates don't need this: the app checks their signature itself.
 
 Requires macOS 12 or later.
 
-**Updating:** News Monitor tells you when a new version is out (in the status bar, the menu bar menu and a notification; you can turn this off in Settings → Updates). Click **Download**, open the DMG and double-click **News Monitor**, then click **Update**. It closes the running copy, replaces it in Applications, ejects the DMG and reopens. Your sources, settings and sign-ins are kept, because they live in your user folder, not inside the app. Once a release key is built in, the app downloads the DMG itself and opens it only if its signature checks out; an unsigned or altered update is refused (see [docs/RELEASE-SIGNING.md](docs/RELEASE-SIGNING.md)).
+**Updating:** News Monitor tells you when a new version is out (in the status bar, the menu bar menu and a notification; you can turn this off in Settings → Updates). Click **Download**, open the DMG and double-click **News Monitor**, then click **Update**. It closes the running copy, replaces it in Applications, ejects the DMG and reopens. Your sources, settings and sign-ins are kept, because they live in your user folder, not inside the app. The app downloads the DMG itself and opens it only if its signature matches the release key built into the app; an unsigned or altered update is refused (see [docs/RELEASE-SIGNING.md](docs/RELEASE-SIGNING.md)).
 
 Two macOS prompts come with each update, because the app isn't signed with a paid Apple Developer ID:
 
@@ -44,7 +57,7 @@ Two macOS prompts come with each update, because the app isn't signed with a pai
 
 ## Build from source
 
-Requires macOS and Node.js 22 or newer.
+Requires macOS and Node.js 22.12 or newer.
 
 ```bash
 git clone https://github.com/Jprdgza/news-monitor.git
@@ -200,14 +213,14 @@ src/renderer/      the interface (plain TypeScript, no framework)
 
 ### Security model
 
-- The app's own windows are sandboxed, use context isolation and a strict Content Security Policy, and can't navigate.
+- The app's own windows are sandboxed, use context isolation and a strict Content Security Policy, and can't navigate. Their pages come from a private `app://` address that serves a fixed list of the app's own files, never from `file://`.
 - The interface reaches the main process through a short list of IPC calls. Each call checks its sender and validates its arguments.
 - News pages run sandboxed. The only preloads in their frames are the ad blocker's, the theme's and one that reports which link you clicked (so a page or ad can't open anything you didn't click), all in an isolated world. Permission requests (camera, location, notifications, …) are denied.
 - The extractor runs in an isolated JavaScript world, so a page can't tamper with it.
 - Links only open in your browser if they are `http(s)`.
-- **Your sign-ins are encrypted at rest.** Cookies are encrypted with a key kept in the macOS Keychain, so another program can't lift your sessions by copying the app's files. Cookies saved by older versions are re-encrypted once, and the plain-text copies are then removed from disk. If that can't be confirmed within three launches, the plain-text copies are removed anyway, which may sign you out of a source.
-- **No debugging backdoor.** The packaged app refuses to start with `--remote-debugging-port` or `--inspect`, and the `RunAsNode`, `NODE_OPTIONS` and inspector fuses are off. The app's code is integrity-checked at launch (asar integrity fuse).
-- **Phishing-resistant sign-in.** Publisher sign-in happens inside the source's tab, whose real host is always shown in the toolbar (with "Not secure" on plain HTTP). Popups open only for Google, Apple, Facebook and Microsoft sign-in, after you click a sign-in link or button, and their title bar always shows the real host. A sign-in popup can only show that provider's sign-in pages and the source's own site; if it tries to go anywhere else, it closes. A tab stays on its source's own site: a link to another site opens in your browser when you click it, and nothing else can send the tab away. Blank windows, which a page could fill with a fake form, never open.
+- **Your sign-ins are encrypted at rest.** Cookies are encrypted with a key kept in the macOS Keychain, so another program can't lift your sessions by copying the app's files. Other things a site stores (local storage, databases, cache) are not encrypted, as in any browser. **Sign out** next to a source in Settings deletes all of it, and so does removing a source you added. Cookies saved by older versions are re-encrypted once, and the plain-text copies are then removed from disk. If that can't be confirmed within three launches, the plain-text copies are removed anyway, which may sign you out of a source.
+- **No debugging backdoor.** The packaged app refuses to start with `--remote-debugging-port` or `--inspect`, and the `RunAsNode`, `NODE_OPTIONS` and inspector fuses are off. The app's code is integrity-checked at launch (asar integrity fuse), it also won't start with `SSLKEYLOGFILE` set, and it checks at launch that its files still carry the signature they were built with. That last check catches accidents and simple tampering; it can't stop a determined program already running under your account, which could replace the check itself.
+- **Phishing-resistant sign-in.** Publisher sign-in happens inside the source's tab, whose real host is always shown in the toolbar. Tabs only load `https`: a plain `http` link on the source's own site loads its `https` version instead. Popups open only for Google, Apple, Facebook and Microsoft sign-in, after you click a sign-in link or button, stay hidden until the provider's page has loaded, and their title bar always shows the real host. A sign-in popup can only show that provider's sign-in pages and the source's own site; if it tries to go anywhere else, it closes. A tab stays on its source's own site: a link to another site opens in your browser when you click it, and nothing else can send the tab away. A link that asks for a new window loads in the tab only if you clicked that exact link. Blank windows, which a page could fill with a fake form, never open.
 - New sign-ins are written to disk within seconds and again before quitting, so a crash doesn't sign you out.
 - Cookies are never logged or sent anywhere. The app reads its cookie file directly only to move cookies saved by older versions into encrypted storage; otherwise only Chromium reads them.
 

@@ -237,6 +237,17 @@ export function prepareSession(id: string): Session {
   return ses;
 }
 
+/**
+ * Sign out of a source and delete everything its site stored on this Mac: cookies, local storage,
+ * databases, service workers and cache (NM-A12).
+ */
+export async function clearSourceData(id: string): Promise<void> {
+  const ses = session.fromPartition(partitionFor(id));
+  await ses.clearStorageData();
+  await ses.clearCache();
+  await ses.cookies.flushStore();
+}
+
 /** Re-apply blocking settings to every prepared session (after the config changes). */
 export function refreshSessions() {
   blockedSources.clear();

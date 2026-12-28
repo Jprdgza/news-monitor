@@ -11,10 +11,12 @@ import { preferenceBoost } from './prefs';
 import { fetchRss } from './rss';
 import { assertPublicHost, redactUrl } from './netGuard';
 import { isDaytime, nextDelayMs } from './schedule';
-import { buildContext, findRelated, isTopSlot, sameEvent, scoreStory, type PageContext } from './scoring';
+import { buildContext, findRelated, isGeneric, isTopSlot, sameEvent, scoreStory, type PageContext } from './scoring';
 import { isSourceBlocked, prepareSession } from './sessions';
 import { activeSources, extractionScript, isLiveUrl, ownsUrl, previewScript, findSource, type ExtractionResult, type RawHeadline, type SourceDef } from './sources';
+import { MAX_PREVIEW, sanitizeExtraction } from './sources/sanitize';
 import { store, type Story } from './store';
+import { MAX_STORY_URLS } from './storeLimits';
 import { classify } from './topics';
 
 const MAX_NOTIFICATIONS_PER_CHECK = 3;
@@ -81,9 +83,10 @@ export class Watcher extends EventEmitter {
         try {
           // Custom sources: the host must still resolve to public addresses right now (NM-22).
           if (source.custom) await assertPublicHost(source.homeUrl);
-          result = await runInHiddenPage<ExtractionResult>(source.id, source.homeUrl, extractionScript(source), {
+          const raw = await runInHiddenPage<unknown>(source.id, source.homeUrl, extractionScript(source), {
             images: cfg.efficiency.loadImagesInChecks,
           });
+          result = sanitizeExtraction(raw, source); // the page decides what it returns (NM-A10)
         } catch (err) {
           log.error(`${source.short} page load/extraction failed: ${err}`);
         }
@@ -96,7 +99,7 @@ export class Watcher extends EventEmitter {
           log.warn(msg);
           warnings.push(msg);
           if (source.rssFeeds.length) {
-            headlines = await fetchRss(source);
+            headlines = sanitizeExtraction({ headlines: await fetchRss(source) }, source).headlines;
             via = 'rss';
             if (headlines.length === 0) warnings.push(`${source.short}: RSS fallback also returned nothing`);
           }
@@ -174,7 +177,7 @@ export class Watcher extends EventEmitter {
     let sentToday = store.stories.filter((s) => budgetTime(s) && now - budgetTime(s)! < 24 * 3_600_000).length;
 
     const candidates = stories
-      .filter((s) => s.score >= threshold && !s.alertedAt && !s.dryRunAlertedAt && !s.duplicateOf && !s.opinion)
+      .filter((s) => s.score >= threshold && !s.alertedAt && !s.dryRunAlertedAt && !s.duplicateOf && !s.opinion && !isGeneric(s))
       .sort((a, b) => b.score - a.score);
     const out: Story[] = [];
     for (const c of candidates) {
@@ -282,7 +285,7 @@ export class Watcher extends EventEmitter {
         // Only load the source's own pages in its signed-in session (NM-02).
         if (!source || !ownsUrl(source, s.url) || !s.url.startsWith('https:')) continue;
         try {
-          const text = await runInHiddenPage<string>(source.id, s.url, previewScript(), { settleMs: 2000, timeoutMs: 45_000 });
+          const text = await runInHiddenPage<unknown>(source.id, s.url, previewScript(), { settleMs: 2000, timeoutMs: 45_000 }).then((t) => (typeof t === 'string' ? t.slice(0, MAX_PREVIEW) : ''));
           if (text) s.preview = text;
           log.info(`Preview ${s.sourceId.toUpperCase()} "${s.headline.slice(0, 50)}": ${text ? text.slice(0, 80) + '…' : '(none)'}`);
         } catch (err) {
@@ -342,6 +345,7 @@ function upsert(source: SourceDef, h: RawHeadline, now: number, pageUrls: Set<st
     );
     if (story) {
       story.urls.push(url);
+      if (story.urls.length > MAX_STORY_URLS) story.urls.shift();
       index.byUrl.set(`${source.id}|${url}`, story);
       log.info(`Matched updated story: "${h.headline}" ~ "${story.headline}"`);
     }

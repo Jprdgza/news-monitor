@@ -1,24 +1,38 @@
 // App entry point: window + browsing tabs, menu bar panel, login item, sleep/wake, IPC.
-import { app, BrowserWindow, WebContentsView, Menu, Tray, ipcMain, nativeImage, powerMonitor, screen, session, shell, dialog } from 'electron';
+import { app, BrowserWindow, WebContentsView, Menu, Tray, ipcMain, nativeImage, powerMonitor, protocol, screen, session, shell, dialog } from 'electron';
 import path from 'node:path';
+import { APP_SCHEME, appUrl, isAppPage, serveApp } from './appProtocol';
 import { getConfig, loadConfig, onConfigChange, openConfigFile, saveConfig, watchConfig, getDefaults } from './config';
 import { isHttpUrl } from './configCore';
 import { alertInbox, availableDays, dayDigest, dayKey, flaggedNow, markAlertsSeen, morningDigest, unseenAlertCount, whatsNew } from './digest';
 import { log, openLogFile } from './log';
 import { notify, setNotificationClickHandler } from './notify';
 import { giveFeedback, resetPrefs } from './prefs';
-import { cleanUserAgent, denyDevices, initBlocker, prepareSession, refreshSessions, setDownloadGesture } from './sessions';
-import { activeSources, allSources, findSource, ownsUrl, partitionFor, PRESETS, extractionScript, type ExtractionResult } from './sources';
+import { cleanUserAgent, clearSourceData, denyDevices, initBlocker, prepareSession, refreshSessions, setDownloadGesture } from './sessions';
+import { activeSources, allSources, findSource, ownsUrl, partitionFor, PRESETS, tabUrl, extractionScript } from './sources';
+import { sanitizeExtraction } from './sources/sanitize';
 import { runInHiddenPage } from './pageLoader';
 import { store } from './store';
 import { palette, pushTheme, registerThemeIpc, themedFor, themeOptions } from './theme';
 import { Watcher } from './watcher';
 import { appMenuTemplate } from './menu';
 import { availableUpdate, downloadUpdate, runInstaller, runningFromDiskImage, startUpdateChecks } from './update';
-import { GESTURE_INPUT_TYPES, identityPopupAllowed, LinkGate, navigationAllowed } from './securityCore';
-import { flushCookies, isIdentityProvider, labelPopup, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches, verifyOwnBundle } from './security';
+import { askingHost, GESTURE_INPUT_TYPES, httpsUpgrade, identityPopupAllowed, LinkGate, navigationAllowed, RateLimit } from './securityCore';
+import { flushCookies, guardPopup, isIdentityProvider, POPUP_OPTIONS, prepareCookieMigration, reencryptCookies, refuseUnexpectedSwitches, verifyOwnBundle } from './security';
 
 refuseUnexpectedSwitches();
+
+// The app's own pages (NM-A16): no fetch API, no CORS, no CSP bypass. Must be registered before `ready`.
+protocol.registerSchemesAsPrivileged([{ scheme: APP_SCHEME, privileges: { standard: true, secure: true } }]);
+
+// An error nobody caught gets one redacted log line. Electron's default is a dialog with the raw
+// error, which a site could trigger over and over (NM-A06).
+const logUncaught = (what: string) => (err: unknown) => {
+  const text = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  log.error(`${what}: ${text.replace(/\s*\n\s*/g, ' | ').slice(0, 1000)}`);
+};
+process.on('uncaughtException', logUncaught('Unexpected error'));
+process.on('unhandledRejection', logUncaught('Unhandled rejection'));
 
 // Layout constants (must match styles.css).
 const TOP_BAR = 48;
@@ -73,6 +87,13 @@ if (!gotLock) {
 }
 app.on('second-instance', () => showWindow());
 
+// No site ever gets a client certificate from the login Keychain (NM-A02). Without this handler
+// Electron answers a certificate request with the first match, without asking.
+app.on('select-client-certificate', (e, _wc, _url, _list, callback) => {
+  e.preventDefault();
+  callback();
+});
+
 // Defense in depth: no <webview> tags anywhere, and new windows only where we allow them.
 app.on('web-contents-created', (_e, contents) => {
   contents.on('will-attach-webview', (e) => e.preventDefault());
@@ -89,14 +110,17 @@ app.on('web-contents-created', (_e, contents) => {
   });
   const id = contents.id;
   contents.once('destroyed', () => linkGate.forget(id));
-  contents.setWindowOpenHandler(({ url }) => {
-    if (isIdentityProvider(url)) return signInPopup(contents, url);
+  contents.setWindowOpenHandler(({ url, referrer }) => {
+    if (isIdentityProvider(url)) return signInPopup(contents, url, referrer?.url);
     if (/^https?:/i.test(url)) openExternalAfterGesture(contents, url);
     return { action: 'deny' };
   });
   contents.on('did-create-window', (child) => {
-    labelPopup(child, () => void flushCookies([contents.session]));
-    pinPopup(child, popupHostsFor(contents));
+    const hosts = popupHostsFor(contents);
+    const childId = child.webContents.id;
+    popupHosts.set(childId, hosts);
+    child.webContents.once('destroyed', () => popupHosts.delete(childId));
+    guardPopup(child, hosts, () => void flushCookies([contents.session]));
   });
   // Pages may only navigate to web pages (no file:, custom app schemes, etc.).
   contents.on('will-navigate', (e, url) => {
@@ -114,32 +138,6 @@ function popupHostsFor(opener: Electron.WebContents): readonly string[] {
   const id = tabSourceOf(opener);
   if (id) return findSource(getConfig(), id)?.hosts ?? [];
   return popupHosts.get(opener.id) ?? [];
-}
-
-/**
- * A sign-in popup stays on identity-provider sign-in pages and the opener source's own https pages
- * (the OAuth return). Any other navigation or redirect of its main frame closes it (NM-33).
- */
-function pinPopup(child: BrowserWindow, hosts: readonly string[]) {
-  const wc = child.webContents;
-  const id = wc.id;
-  popupHosts.set(id, hosts);
-  wc.once('destroyed', () => popupHosts.delete(id));
-  const guard = (e: Electron.Event, url: string, isMainFrame: boolean) => {
-    if (!isMainFrame || navigationAllowed({ url, kind: 'popup', sourceHosts: hosts })) return;
-    e.preventDefault();
-    let host = '';
-    try {
-      host = new URL(url).hostname;
-    } catch {
-      /* logged without a host */
-    }
-    log.info(`Closed a sign-in window that tried to go to ${host || 'another page'}`);
-    setImmediate(() => !child.isDestroyed() && child.close());
-  };
-  wc.on('will-navigate', (e) => guard(e, e.url, true));
-  wc.on('will-frame-navigate', (e) => guard(e, e.url, e.isMainFrame));
-  wc.on('will-redirect', (e) => guard(e, e.url, e.isMainFrame));
 }
 
 /** The source whose visible tab this is, if any. */
@@ -173,7 +171,8 @@ app.on('will-quit', (e) => {
   e.preventDefault();
   cookiesFlushed = true;
   const sessions = [...tabs.keys()].map((id) => prepareSession(id));
-  void flushCookies(sessions).finally(() => app.quit());
+  // On a later turn: with no sources the flush ends at once, and a quit from inside this event is ignored.
+  void flushCookies(sessions).finally(() => setImmediate(() => app.quit()));
 });
 
 app.whenReady().then(async () => {
@@ -194,17 +193,27 @@ app.whenReady().then(async () => {
   );
   if (INSTALLER) return runInstaller();
   // A modified bundle never gets to open the signed-in sessions or the Keychain cookie key (NM-37).
-  if (!(await verifyOwnBundle())) {
+  const bundle = await verifyOwnBundle();
+  if (bundle !== 'ok') {
     dialog.showMessageBoxSync({
       type: 'warning',
       buttons: ['Quit'],
-      message: "News Monitor's files have been changed since it was installed",
-      detail:
-        'Something modified the app on this Mac, so it won\'t open your sign-ins. Download News Monitor again from its GitHub releases page, install it over this copy, and check your Mac for software you didn\'t install.',
+      ...(bundle === 'changed'
+        ? {
+            message: "News Monitor's files have been changed since it was installed",
+            detail:
+              'Something modified the app on this Mac, so it won\'t open your sign-ins. Download News Monitor again from its GitHub releases page, install it over this copy, and check your Mac for software you didn\'t install.',
+          }
+        : {
+            message: "News Monitor couldn't check its own files",
+            detail: 'The check took too long, so it won\'t open your sign-ins yet. Your Mac may be very busy: open News Monitor again in a minute.',
+          }),
     });
     app.exit(1);
     return;
   }
+  // Only the default session, which the app's own windows use, knows app://. Site sessions don't.
+  protocol.handle(APP_SCHEME, (req) => serveApp(req.url, req.method, path.join(__dirname, '..', 'renderer')));
   // The app's own windows use the default session and need no permissions at all (NM-14).
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
@@ -330,7 +339,7 @@ function createWindow(show: boolean) {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, devTools: !app.isPackaged },
   });
   lockDownAppContents(win);
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  void win.loadURL(appUrl('index.html'));
   syncTabs();
   win.on('resize', layoutViews);
   win.on('blur', leaveHtmlFullScreen);
@@ -429,14 +438,15 @@ function ensureView(id: string) {
   if (!tab || !source || !win || tab.view) return;
   prepareSession(id);
   // nodeIntegrationInSubFrames only runs the session preloads (theme, cosmetic ad filters) in
-  // iframes too; pages stay sandboxed with no Node access.
+  // iframes too; pages stay sandboxed with no Node access. disableDialogs: a page's alert(),
+  // confirm() and prompt() would otherwise look like the app's own native dialogs (NM-A04).
   const view = new WebContentsView({
-    webPreferences: { partition: partitionFor(id), contextIsolation: true, sandbox: true, spellcheck: false, nodeIntegrationInSubFrames: true, devTools: !app.isPackaged },
+    webPreferences: { partition: partitionFor(id), contextIsolation: true, sandbox: true, spellcheck: false, nodeIntegrationInSubFrames: true, disableDialogs: true, devTools: !app.isPackaged },
   });
   const cfg = getConfig();
   view.setBackgroundColor(themedFor(cfg, id) ? palette(cfg).bg : '#ffffff');
   const wc = view.webContents;
-  wc.setWindowOpenHandler(({ url }) => handleNewWindow(id, url, wc));
+  wc.setWindowOpenHandler(({ url, referrer }) => handleNewWindow(id, url, wc, referrer?.url));
   // The tab stays on the source's own site (and identity-provider sign-in). Leaving it opens the
   // page in the browser instead, only if the user clicked that link in the top page (NM-32, NM-33).
   // A redirect off-site counts the click on the link that started the navigation.
@@ -444,9 +454,18 @@ function ensureView(id: string) {
   wc.on('did-start-navigation', (e) => {
     if (e.isMainFrame && !e.isSameDocument) navStart = e.url;
   });
+  // Plain http on the source's own site loads as https instead, a few times at most in case the site
+  // keeps sending it back to http (NM-A03).
+  const upgrades = new RateLimit(3, 10_000);
   const keepOnSite = (e: Electron.Event, url: string, clickedUrl: string) => {
     if (navigationAllowed({ url, kind: 'tab', sourceHosts: source.hosts })) return;
     e.preventDefault();
+    const secure = httpsUpgrade(url, source.hosts);
+    if (secure) {
+      if (upgrades.allow(Date.now())) setImmediate(() => !wc.isDestroyed() && void wc.loadURL(secure).catch(() => {}));
+      else log.info(`Stopped the ${source.short} tab: ${new URL(secure).hostname} keeps redirecting to plain http`);
+      return;
+    }
     if (/^https?:/i.test(url) && linkGate.allowUrl(wc.id, clickedUrl, Date.now())) {
       void shell.openExternal(url);
       return;
@@ -484,7 +503,8 @@ function ensureView(id: string) {
     log.warn(`${source.short} tab crashed; it will reload when opened`);
     unloadView(id);
   });
-  const restore = tab.lastUrl && Date.now() - tab.unloadedAt < RESTORE_URL_MS && ownsUrl(source, tab.lastUrl) ? tab.lastUrl : source.homeUrl;
+  const recent = tab.lastUrl && Date.now() - tab.unloadedAt < RESTORE_URL_MS ? tabUrl(source, tab.lastUrl) : null;
+  const restore = recent ?? source.homeUrl;
   wc.loadURL(restore).catch(() => {});
   tab.view = view;
   win.contentView.addChildView(view);
@@ -529,7 +549,7 @@ b{font-weight:600}</style><div><b>${escapeHtml(host || 'This page')}</b> is full
     focusable: false,
     skipTaskbar: true,
     type: 'panel',
-    webPreferences: { sandbox: true, contextIsolation: true, javascript: false, spellcheck: false, devTools: !app.isPackaged },
+    webPreferences: { sandbox: true, contextIsolation: true, javascript: false, disableDialogs: true, spellcheck: false, devTools: !app.isPackaged },
   });
   lockDownAppContents(notice);
   notice.setAlwaysOnTop(true, 'screen-saver');
@@ -599,6 +619,26 @@ function sweepTabs() {
   if (changed) pushState();
 }
 
+/** Close a source's tab, then delete its sign-in and site data (NM-A12). Resolves false if that failed. */
+async function signOutOf(id: string): Promise<boolean> {
+  unloadView(id); // first, so the page can't write its cookies back
+  const tab = tabs.get(id);
+  if (tab) tab.lastUrl = '';
+  let ok = true;
+  try {
+    await clearSourceData(id);
+    log.info(`Signed out of ${id} and cleared its data`);
+  } catch (err) {
+    ok = false;
+    log.warn(`Could not clear the data of ${id}: ${err}`);
+  }
+  delete store.state.login[id]; // so the next check doesn't report an expired session
+  store.saveState();
+  if (id === activeTab && win?.isVisible()) ensureView(id);
+  pushState();
+  return ok;
+}
+
 function layoutViews() {
   if (!win) return;
   const [w, h] = win.getContentSize();
@@ -634,10 +674,10 @@ function openStory(sourceId: string, url: string, storyId?: string) {
   }
   showWindow();
   selectTab(sourceId);
-  if (url && ownsUrl(source, url)) tabs.get(sourceId)!.view?.webContents.loadURL(url).catch(() => {});
+  const target = url ? tabUrl(source, url) : null;
+  if (target) tabs.get(sourceId)!.view?.webContents.loadURL(target).catch(() => {});
 }
 
-/** Links that open a new window: keep a source's links in its tab, allow sign-in popups, send the rest to the browser. */
 /**
  * Send a page's link to the default browser only when the user just clicked that very link in the
  * tab's top-level page (NM-08, NM-32). A click elsewhere in the tab doesn't let an ad open anything.
@@ -660,26 +700,23 @@ function openExternalAfterGesture(wc: Electron.WebContents, url: string) {
  * A sign-in popup opens for a provider link the user clicked in the top page, or a click in the
  * provider's own button frame (NM-20, NM-32). A page that opens the popup from its own script right
  * after a click (no matching link) gets a native dialog naming both real hosts, Cancel by default.
+ * The dialog names the frame that asked, not the tab's page, and a frame that isn't the source's own
+ * page (an ad) or hides who it is gets no dialog at all (NM-A01).
  */
-function signInPopup(wc: Electron.WebContents, url: string): Electron.WindowOpenHandlerResponse {
+function signInPopup(wc: Electron.WebContents, url: string, referrer: string | undefined): Electron.WindowOpenHandlerResponse {
   const now = Date.now();
   const allow = { action: 'allow', overrideBrowserWindowOptions: POPUP_OPTIONS } as const;
   if (identityPopupAllowed(isIdentityProvider(url), linkGate, wc.id, url, now)) return allow;
   const provider = new URL(url).hostname;
-  if (isIdentityProvider(url) && linkGate.recentClick(wc.id, now)) {
-    let page = '';
-    try {
-      page = new URL(wc.getURL()).hostname;
-    } catch {
-      /* named as "This page" */
-    }
+  const page = askingHost(referrer, popupHostsFor(wc));
+  if (page && linkGate.recentClick(wc.id, now)) {
     const options: Electron.MessageBoxSyncOptions = {
       type: 'question',
       buttons: ['Cancel', 'Open sign-in window'],
       defaultId: 0,
       cancelId: 0,
       message: `Open a sign-in window for ${provider}?`,
-      detail: `${page || 'This page'} wants to open ${provider} to sign you in. Only continue if you just clicked a sign-in button on ${page || 'this page'}.`,
+      detail: `${page} wants to open ${provider} to sign you in. Only continue if you just clicked a sign-in button on ${page}.`,
     };
     const choice = win && !win.isDestroyed() ? dialog.showMessageBoxSync(win, options) : dialog.showMessageBoxSync(options);
     if (choice === 1) return allow;
@@ -688,7 +725,12 @@ function signInPopup(wc: Electron.WebContents, url: string): Electron.WindowOpen
   return { action: 'deny' };
 }
 
-function handleNewWindow(sourceId: string, url: string, wc: Electron.WebContents): Electron.WindowOpenHandlerResponse {
+/**
+ * Links that open a new window: a source's own links load in its tab over https, sign-in popups are
+ * allowed, the rest go to the browser. Each needs the user's click on that exact link: before, any
+ * ad's window.open() could send the tab to a page of its choosing on the source's site (NM-A03).
+ */
+function handleNewWindow(sourceId: string, url: string, wc: Electron.WebContents, referrer: string | undefined): Electron.WindowOpenHandlerResponse {
   let host = '';
   let protocol = '';
   try {
@@ -701,10 +743,12 @@ function handleNewWindow(sourceId: string, url: string, wc: Electron.WebContents
   const source = findSource(getConfig(), sourceId);
   // Third-party sign-in (Google, Apple, …) opens as a popup whose title shows the real host.
   // Anything else, including blank windows a page could fill with a fake form, never opens here.
-  if (isIdentityProvider(url)) return signInPopup(wc, url);
+  if (isIdentityProvider(url)) return signInPopup(wc, url, referrer);
   if (!host) return { action: 'deny' };
-  if (source && ownsUrl(source, url)) {
-    tabs.get(sourceId)?.view?.webContents.loadURL(url).catch(() => {});
+  const target = source ? tabUrl(source, url) : null;
+  if (target) {
+    if (linkGate.allowUrl(wc.id, url, Date.now())) tabs.get(sourceId)?.view?.webContents.loadURL(target).catch(() => {});
+    else log.info(`Kept a page from sending its tab to ${host} without a click on that link`);
     return { action: 'deny' };
   }
   if (protocol === 'https:' || protocol === 'http:') openExternalAfterGesture(wc, url);
@@ -768,7 +812,7 @@ function updateBadges() {
 /** Only the app's own pages (main window, menu bar panel) may call the API. */
 function fromApp(e: Electron.IpcMainInvokeEvent): boolean {
   const ok = (w: BrowserWindow | null) => !!w && !w.isDestroyed() && e.sender === w.webContents;
-  return (ok(win) || ok(popover)) && (e.senderFrame?.url ?? '').startsWith('file://');
+  return (ok(win) || ok(popover)) && isAppPage(e.senderFrame?.url ?? '');
 }
 function handle(channel: string, fn: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown) {
   ipcMain.handle(channel, (e, ...args) => {
@@ -821,7 +865,31 @@ handle('runCheck', () => {
 });
 handle('getConfig', () => getConfig());
 handle('getDefaults', () => getDefaults());
-handle('saveConfig', (_e, cfg: unknown) => saveConfig(cfg));
+handle('saveConfig', async (_e, cfg: unknown) => {
+  // A custom source removed in Settings takes its sign-in and site data with it, so a later source that
+  // gets the same id can't inherit them (NM-A12). Turning a source off keeps them. Only here, not for a
+  // hand-edited config file: a typo there falls back to the defaults and would sign you out everywhere.
+  const before = getConfig().sources.custom.map((c) => c.id);
+  const saved = saveConfig(cfg);
+  const removed = before.filter((id) => !saved.sources.custom.some((c) => c.id === id));
+  for (const id of removed) await signOutOf(id);
+  return saved;
+});
+handle('clearSource', async (_e, id: unknown) => {
+  if (!isKnownSource(id)) return false;
+  const { name } = findSource(getConfig(), id as string)!;
+  const options: Electron.MessageBoxOptions = {
+    type: 'question',
+    buttons: ['Cancel', 'Sign Out and Clear'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Sign out of ${name} and clear its data?`,
+    detail: `This deletes the cookies, storage and cache ${name} keeps in News Monitor. You'll have to sign in again. Your briefing and alerts stay.`,
+  };
+  const { response } = win && !win.isDestroyed() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+  if (response !== 1) return false;
+  return signOutOf(id as string);
+});
 handle('listSources', () => {
   const cfg = getConfig();
   return allSources(cfg).map((s) => ({ id: s.id, name: s.name, short: s.short, color: s.color, homeUrl: s.homeUrl, custom: !!s.custom, requiresLogin: s.requiresLogin, preset: PRESETS.some((p) => p.id === s.id) }));
@@ -921,7 +989,7 @@ function togglePopover() {
     lockDownAppContents(popover);
     popover.setAlwaysOnTop(true, 'pop-up-menu');
     popover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
-    popover.loadFile(path.join(__dirname, '..', 'renderer', 'popover.html'));
+    void popover.loadURL(appUrl('popover.html'));
     popover.on('blur', () => popover?.hide());
     popover.on('hide', () => (popoverHiddenAt = Date.now()));
   }
@@ -942,7 +1010,7 @@ async function checkSources() {
     prepareSession(source.id);
     const t0 = Date.now();
     try {
-      const r = await runInHiddenPage<ExtractionResult>(source.id, source.homeUrl, extractionScript(source));
+      const r = sanitizeExtraction(await runInHiddenPage<unknown>(source.id, source.homeUrl, extractionScript(source)), source);
       const top = r.headlines.slice(0, 4).map((h) => `      #${h.position} ${h.fontSize}px ${h.opinion ? '[opinion] ' : ''}${h.live ? '[live] ' : ''}${h.headline.slice(0, 90)}`);
       console.log(`${source.short.padEnd(5)} ${String(r.headlines.length).padStart(3)} headlines  ${r.headlines.filter((h) => h.dek).length} with deks  ${((Date.now() - t0) / 1000).toFixed(1)}s  login: ${r.login.loggedIn} (${r.login.reason})\n${top.join('\n')}`);
     } catch (err) {

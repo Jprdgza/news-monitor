@@ -130,7 +130,7 @@ export function isPublicHttpUrl(url: string): boolean {
   // One trailing dot is the same host ("localhost." is localhost) and would beat every suffix check (NM-22).
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!h || h.endsWith('.')) return false;
-  if (!h.includes('.') || /\.(local|localhost|internal|lan|home|test)$/.test(h)) return false;
+  if (!h.includes('.') || /\.(local|localhost|internal|lan|home|test|home\.arpa|corp|intranet|private)$/.test(h)) return false;
   if (/^[\d.]+$/.test(h)) return isPublicIp(h);
   if (h.includes(':')) return false; // IPv6 literals
   return true;
@@ -163,12 +163,29 @@ export function isPublicIp(ip: string): boolean {
   if (!v6.includes(':')) return false;
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
   if (mapped) return isPublicIp(mapped[1]);
-  if (v6 === '::' || v6 === '::1') return false;
   // Global unicast is 2000::/3. Everything else (link-local fe80::/10, unique-local fc00::/7,
   // multicast ff00::/8, NAT64 and other special prefixes) is refused.
-  if (!/^[23][0-9a-f]{0,3}:/.test(v6)) return false;
-  if (/^2001:(db8|0?0?0?0?):/.test(v6) || /^2002:/.test(v6)) return false; // documentation, Teredo, 6to4
+  const g = hextets(v6);
+  if (!g || g[0] < 0x2000 || g[0] > 0x3fff) return false;
+  if (g[0] === 0x2002) return false; // 6to4
+  if (g[0] === 0x3fff && g[1] < 0x1000) return false; // 3fff::/20, documentation (NM-A18)
+  if (g[0] === 0x2001) {
+    if (g[1] === 0 || g[1] === 0xdb8) return false; // Teredo, documentation
+    if (g[1] === 2 && g[2] === 0) return false; // 2001:2::/48, benchmarking (NM-A18)
+    if (g[1] >= 0x10 && g[1] <= 0x2f) return false; // 2001:10::/28 and 2001:20::/28, ORCHID (NM-A18)
+  }
   return true;
+}
+
+/** The eight 16-bit groups of an IPv6 address, or null if it isn't one. */
+function hextets(ip: string): number[] | null {
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const parts = halves.map((h) => (h ? h.split(':') : []));
+  const missing = 8 - parts.flat().length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const all = halves.length === 1 ? parts[0] : [...parts[0], ...Array<string>(missing).fill('0'), ...parts[1]];
+  return all.every((p) => /^[0-9a-f]{1,4}$/.test(p)) ? all.map((p) => parseInt(p, 16)) : null;
 }
 
 /**

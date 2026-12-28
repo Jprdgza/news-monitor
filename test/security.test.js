@@ -1,8 +1,10 @@
 // Regression tests for the security review findings (NM-xx ids).
-// Pure modules only (no Electron needed). Run: npm test
+// No Electron needed: pure modules, and the real main.js on a stub (helpers/electron-stub.js). Run: npm test
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+
+const { loadMain, event } = require('./helpers/electron-stub');
 
 const dist = (m) => require(path.join(__dirname, '..', 'dist', 'main', m));
 
@@ -176,8 +178,8 @@ test('NM-06: downloaded scriptlets can never run in a page', async () => {
   const safe = guardCosmeticRequest(e);
   assert.ok(safe);
   assert.equal(await safe.event.sender.executeJavaScript('alert(document.cookie)', true), undefined);
-  safe.event.sender.insertCSS('.ad{display:none}', { cssOrigin: 'user' });
-  assert.deepEqual(css, ['.ad{display:none}']);
+  safe.event.sender.insertCSS('.ad{display:none!important}', { cssOrigin: 'user' });
+  assert.deepEqual(css, ['.ad { display: none !important; }']);
   assert.deepEqual(JSON.parse(NO_REMOTE_RESOURCES), { scriptlets: [], redirects: [] });
 });
 
@@ -258,7 +260,7 @@ test('NM-12: Electron is at least 45.4.1 (Chromium 156.0.8078.100 security backp
 
 // ---------- NM-35: Electron pinned to the newest 45.x ----------
 // Raise this floor to the newest Electron 45.x before every release.
-test('NM-35: Electron is at least 45.6.1 and pinned to an exact version', () => {
+test('NM-35: Electron is at least 45.8.2 and pinned to an exact version', () => {
   const pkg = require(path.join(__dirname, '..', 'package.json'));
   const lock = require(path.join(__dirname, '..', 'package-lock.json'));
   const spec = pkg.devDependencies.electron;
@@ -267,13 +269,26 @@ test('NM-35: Electron is at least 45.6.1 and pinned to an exact version', () => 
   assert.equal(v, spec, 'lockfile matches package.json');
   const [a, b, c] = v.split('.').map(Number);
   assert.equal(a, 45, 'still on the 45 line');
-  assert.ok(b > 6 || (b === 6 && c >= 1), v);
+  assert.ok(b > 8 || (b === 8 && c >= 2), v);
+});
+
+test('NM-A05: a release build stops when the pinned Electron is behind the newest patch of its major', async (t) => {
+  const { newestOfMajor, checkPin, main } = require(path.join(__dirname, '..', 'scripts', 'check-electron.js'));
+  const versions = ['44.9.9', '45.0.0-beta.3', '45.6.1', '45.10.0', '45.8.2', '46.0.0'];
+  assert.equal(newestOfMajor(versions, '45.6.1'), '45.10.0', 'numeric order, no prereleases, same major');
+  assert.equal(checkPin(versions, '45.8.2').ok, false);
+  assert.equal(checkPin(versions, '45.10.0').ok, true);
+  assert.equal(checkPin(versions, '^45.10.0').ok, false, 'a range is not a pin');
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'error', () => {});
+  assert.equal(await main(async () => { throw new Error('offline'); }), 0, 'skipped offline');
+  assert.equal(await main(async () => Response.json({ versions: { '45.99.0': {} } })), 1, 'an old pin fails the build');
+  assert.match(require(path.join(__dirname, '..', 'package.json')).scripts.dist, /^node scripts\/check-electron\.js && /);
 });
 
 // ---------- NM-13: fuses ----------
-// grantFileProtocolExtraPrivileges stays at its default (on). Turned off, file:// can no longer read
-// the app's own pages from app.asar: on macOS the window fails with ERR_FILE_NOT_FOUND and stays
-// blank. Turning it off needs the UI served from a custom app:// protocol first.
+// grantFileProtocolExtraPrivileges can be off because the UI comes from app:// (NM-A16). With pages on
+// file://, turning it off left the window blank: file:// can then no longer read app.asar.
 test('NM-13: Electron fuses are all set to their locked-down values', () => {
   const fuses = require(path.join(__dirname, '..', 'package.json')).build.electronFuses;
   assert.deepEqual(fuses, {
@@ -283,6 +298,7 @@ test('NM-13: Electron fuses are all set to their locked-down values', () => {
     onlyLoadAppFromAsar: true,
     enableCookieEncryption: true,
     enableEmbeddedAsarIntegrityValidation: true,
+    grantFileProtocolExtraPrivileges: false,
   });
 });
 
@@ -343,7 +359,7 @@ test('NM-18: no build package is on a minimatch version hit by GHSA-g3hv-75wg-m2
 });
 
 // ---------- NM-36: build toolchain audit ----------
-test('NM-36: the lockfile has no tar, cross-spawn, glob, rimraf or minimatch on a vulnerable version', () => {
+test('NM-36, NM-A17: the lockfile has no build package on a vulnerable version', () => {
   const lock = require(path.join(__dirname, '..', 'package-lock.json'));
   const ver = (v) => v.split('.').map(Number);
   const below = (v, min) => {
@@ -359,6 +375,8 @@ test('NM-36: the lockfile has no tar, cross-spawn, glob, rimraf or minimatch on 
     rimraf: (v) => (ver(v)[0] >= 2 && below(v, '3.0.3')) || (ver(v)[0] >= 4 && below(v, '6.1.4')),
     minimatch: (v) => ver(v)[0] === 11 && below(v, '11.0.10'),
     '@electron/asar': (v) => below(v, '4.3.2'),
+    plist: (v) => below(v, '5.0.1'), // NM-A17
+    semver: (v) => ver(v)[0] === 7 && below(v, '7.8.6'), // NM-A17
   };
   const bad = [];
   for (const [where, info] of Object.entries(lock.packages)) {
@@ -566,6 +584,7 @@ test('NM-33: sign-in popups stay on the provider and the source; tabs stay on th
   assert.equal(popup('file:///etc/passwd'), false);
   assert.equal(tab('https://www.nytimes.com/2026/12/04/world/x.html'), true);
   assert.equal(tab('https://cooking.nytimes.com/'), true);
+  assert.equal(tab('http://www.nytimes.com/'), false, 'plain http in a tab (NM-A03)');
   assert.equal(tab('https://evil.example/'), false, 'tab navigation off-site');
   assert.equal(tab('https://nytimes.com.evil.example/'), false, 'look-alike host');
   assert.equal(tab('https://accounts.google.com/o/oauth2/v2/auth'), true, 'publisher sign-in through Google in the tab');
@@ -577,11 +596,9 @@ test('NM-33: sign-in popups stay on the provider and the source; tabs stay on th
 
 test('NM-33: popups close and tabs refuse off-site navigations and redirects', () => {
   const main = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.ts'), 'utf8');
-  assert.match(main, /pinPopup\(child, popupHostsFor\(contents\)\)/);
-  const pin = main.slice(main.indexOf('function pinPopup'), main.indexOf('/** The source whose visible tab this is'));
-  for (const ev of ['will-navigate', 'will-frame-navigate', 'will-redirect']) assert.match(pin, new RegExp(`wc\\.on\\('${ev}'`));
-  assert.match(pin, /navigationAllowed\(\{ url, kind: 'popup'/);
-  assert.match(pin, /child\.close\(\)/);
+  assert.match(main, /guardPopup\(child, hosts,/);
+  const security = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'security.ts'), 'utf8');
+  for (const ev of ['will-navigate', 'will-frame-navigate', 'will-redirect']) assert.match(security, new RegExp(`wc\\.on\\('${ev}'`));
   assert.match(main, /navigationAllowed\(\{ url, kind: 'tab', sourceHosts: source\.hosts \}\)/);
   assert.match(main, /wc\.on\('will-redirect', \(e\) => \{\s*if \(e\.isMainFrame\) keepOnSite\(e, e\.url, navStart\)/);
   assert.match(main, /linkGate\.allowUrl\(wc\.id, clickedUrl, Date\.now\(\)\)\) \{\s*void shell\.openExternal\(url\)/);
@@ -679,8 +696,8 @@ test('NM-37: a packaged build verifies its own bundle before any session opens; 
   assert.match(ent, /com\.apple\.security\.cs\.disable-library-validation/, 'the reason for the check is still there');
   const sec = read('src/main/security.ts');
   const fn = sec.slice(sec.indexOf('export function verifyOwnBundle'));
-  assert.match(fn, /if \(!app\.isPackaged \|\| process\.platform !== 'darwin'\) return Promise\.resolve\(true\);/, 'only when packaged');
-  assert.match(fn, /execFile\('\/usr\/bin\/codesign', \['--verify', '--deep', '--strict', bundle\]/);
+  assert.match(fn, /if \(!app\.isPackaged \|\| process\.platform !== 'darwin'\) return Promise\.resolve\('ok'\);/, 'only when packaged');
+  assert.match(fn, /execFile\('\/usr\/bin\/codesign', args,/);
   const main = read('src/main/main.ts');
   const ready = main.slice(main.indexOf('app.whenReady().then(async'));
   const check = ready.indexOf('await verifyOwnBundle()');
@@ -688,7 +705,7 @@ test('NM-37: a packaged build verifies its own bundle before any session opens; 
   for (const later of ['session.defaultSession.setPermissionRequestHandler', 'loadConfig()', 'prepareCookieMigration()', 'store.load()']) {
     assert.ok(ready.indexOf(later) > check, `${later} comes after the check`);
   }
-  assert.match(ready.slice(check, check + 900), /app\.exit\(1\)/, 'a modified bundle quits');
+  assert.match(ready.slice(check, check + 1400), /app\.exit\(1\)/, 'a modified bundle quits');
 });
 
 // ---------- NM-21: dependency install scripts ----------
@@ -1101,4 +1118,645 @@ test('NM-28: a chunked body over the cap is refused while streaming, never buffe
   const theme = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'theme.ts'), 'utf8');
   assert.doesNotMatch(theme, /arrayBuffer\(\)/);
   assert.match(theme, /readCappedBytes\(res, FETCH_MAX_BYTES\)/);
+});
+
+// ---------- NM-A02: client certificates ----------
+test('NM-A02: a site that asks for a client certificate gets none', async () => {
+  const m = await loadMain();
+  try {
+    const e = event();
+    const answers = [];
+    m.app.emit('select-client-certificate', e, null, 'https://attacker.example/', [{ subjectName: 'Work identity' }], (...a) => answers.push(a));
+    assert.ok(e.defaultPrevented, 'Electron would otherwise send the first certificate');
+    assert.deepEqual(answers.map((a) => a[0]), [undefined]);
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A04: native dialogs from pages ----------
+test('NM-A04: alert(), confirm() and prompt() are off in tabs, popups, hidden checks and the full-screen notice', async () => {
+  const m = await loadMain();
+  try {
+    const tab = await m.openTab('nyt');
+    const view = m.state.views[0];
+    assert.equal(view.options.webPreferences.disableDialogs, true, 'tab');
+    assert.equal(m.dist('security.js').POPUP_OPTIONS.webPreferences.disableDialogs, true, 'sign-in popup');
+
+    const known = new Set(m.state.windows);
+    const added = () => {
+      const w = m.state.windows.filter((x) => !known.has(x));
+      w.forEach((x) => known.add(x));
+      assert.equal(w.length, 1);
+      return w[0];
+    };
+    tab.emit('enter-html-full-screen');
+    assert.equal(added().options.webPreferences.disableDialogs, true, 'full-screen notice');
+
+    const work = m.dist('pageLoader.js').runInHiddenPage('nyt', 'https://www.nytimes.com/', '1');
+    const timedOut = assert.rejects(work, /timed out/);
+    assert.equal(added().options.webPreferences.disableDialogs, true, 'hidden check');
+    await m.fire(60_000); // its timeout
+    await timedOut;
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A03: forced tab navigation and plain http ----------
+test('NM-A03: a source URL is https, with no user name, password or odd port', () => {
+  const { ownsUrl, tabUrl, PRESETS } = dist('sources/index.js');
+  const { httpsUpgrade } = dist('securityCore.js');
+  const nyt = PRESETS.find((p) => p.id === 'nyt');
+  assert.ok(ownsUrl(nyt, 'https://cooking.nytimes.com/x'));
+  for (const bad of ['http://www.nytimes.com/', 'https://u:p@www.nytimes.com/', 'https://u@www.nytimes.com/', 'https://www.nytimes.com:8443/', 'https://nytimes.com.attacker.example/', 'javascript:1', '']) {
+    assert.equal(ownsUrl(nyt, bad), false, bad);
+  }
+  assert.equal(tabUrl(nyt, 'http://sub.nytimes.com/a?b=1#c'), 'https://sub.nytimes.com/a?b=1#c');
+  for (const bad of ['http://attacker.example/', 'http://u:p@www.nytimes.com/', 'http://www.nytimes.com:8080/', 'ftp://www.nytimes.com/']) assert.equal(httpsUpgrade(bad, nyt.hosts), null, bad);
+});
+
+test('NM-A03: a page can send its tab somewhere only through a link the user clicked, always over https', async () => {
+  const m = await loadMain();
+  try {
+    const wc = await m.openTab('nyt');
+    const loads = () => wc.loads.splice(0);
+    loads();
+    const story = 'https://www.nytimes.com/2026/12/20/us/story.html';
+    wc.windowOpen({ url: story });
+    assert.deepEqual(loads(), [], 'no click, no load');
+    assert.ok(m.logs.some((l) => l.includes('www.nytimes.com')) && !m.logs.some((l) => l.includes('story.html')), 'only the host is logged');
+
+    m.click(wc, story);
+    assert.equal(wc.windowOpen({ url: 'https://www.nytimes.com/other.html' }).action, 'deny');
+    assert.deepEqual(loads(), [], 'another URL right after the click');
+    assert.equal(wc.windowOpen({ url: story, disposition: 'background-tab' }).action, 'deny');
+    assert.deepEqual(loads(), [story], 'the clicked link opens in the tab');
+    wc.windowOpen({ url: story });
+    assert.deepEqual(loads(), [], 'one click, one load');
+
+    m.click(wc, 'http://sub.nytimes.com/a');
+    wc.windowOpen({ url: 'http://sub.nytimes.com/a' });
+    assert.deepEqual(loads(), ['https://sub.nytimes.com/a']);
+    assert.deepEqual(m.state.opened, [], 'nothing went to the browser');
+  } finally {
+    m.close();
+  }
+});
+
+test('NM-A03: http links, redirects, stories and restored tabs load over https, without looping', async () => {
+  const m = await loadMain();
+  try {
+    let wc = await m.openTab('nyt');
+    wc.loads.length = 0;
+    const go = (type, url) => {
+      const e = event({ url, isMainFrame: true });
+      wc.emit(type, e, url);
+      return e.defaultPrevented;
+    };
+    assert.ok(!go('will-navigate', 'https://www.nytimes.com/section/us'));
+    assert.ok(go('will-navigate', 'http://sub.nytimes.com/x'), 'http never loads');
+    await m.settle(3);
+    assert.deepEqual(wc.loads, ['https://sub.nytimes.com/x']);
+    for (let i = 0; i < 10; i++) assert.ok(go('will-redirect', 'http://sub.nytimes.com/x'));
+    await m.settle(3);
+    assert.equal(wc.loads.length, 3, 'a redirect loop stops');
+    assert.ok(go('will-redirect', 'http://attacker.example/'));
+    await m.settle(3);
+    assert.equal(wc.loads.length, 3);
+    assert.deepEqual(m.state.opened, []);
+
+    await m.invoke('openStory', 'nyt', 'http://www.nytimes.com/old-story.html');
+    assert.equal(wc.loads.at(-1), 'https://www.nytimes.com/old-story.html');
+
+    for (const [last, restored] of [['http://www.nytimes.com/left-here', 'https://www.nytimes.com/left-here'], ['https://u:p@www.nytimes.com/', 'https://www.nytimes.com/'], ['http://attacker.example/', 'https://www.nytimes.com/']]) {
+      wc.url = last;
+      wc.emit('render-process-gone', {});
+      assert.ok(wc.destroyed);
+      wc = await m.openTab('nyt');
+      assert.deepEqual(wc.loads, [restored]);
+    }
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A01: sign-in popups ----------
+const GOOGLE = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x';
+
+/** Open a sign-in popup from the visible NYT tab, through the provider link the user clicked. */
+async function signInPopup(m, url = GOOGLE) {
+  const tab = m.state.views[0]?.webContents ?? (await m.openTab('nyt'));
+  tab.url = 'https://www.nytimes.com/';
+  m.click(tab, url);
+  const { child } = m.openWindow(tab, url);
+  assert.ok(child, 'the popup is allowed');
+  const wc = child.webContents;
+  return {
+    child,
+    start: (u) => wc.emit('did-start-navigation', event({ url: u, isMainFrame: true, isSameDocument: false })),
+    commit: (u) => {
+      wc.url = u;
+      wc.emit('did-navigate', event(), u, 200, 'OK');
+    },
+    title: (t) => {
+      const e = event();
+      wc.emit('page-title-updated', e, t);
+      assert.ok(e.defaultPrevented);
+    },
+    /** Every title the window had while someone could see it. */
+    visibleTitles: () => child.titles.filter((t) => t.visible).map((t) => t.title),
+  };
+}
+
+test('NM-A01: popup states: hidden until an allowed page commits, closed on anything else', () => {
+  const { PopupGuard } = dist('securityCore.js');
+  const nyt = ['nytimes.com'];
+  const bad = ['about:blank', 'about:srcdoc', 'blob:https://www.nytimes.com/1', 'data:text/html,x', '', 'http://www.nytimes.com/', 'https://attacker.example/'];
+  for (const url of bad) {
+    const shown = new PopupGuard(nyt);
+    assert.equal(shown.started(GOOGLE), 'ok');
+    assert.equal(shown.committed(GOOGLE), 'show');
+    assert.equal(shown.started(url), 'close', `start ${url}`);
+    assert.equal(shown.committed(GOOGLE), 'close', 'closed stays closed');
+    const g = new PopupGuard(nyt);
+    g.committed(GOOGLE);
+    assert.equal(g.committed(url), 'close', `commit ${url}`);
+  }
+  const first = new PopupGuard(nyt);
+  assert.equal(first.started('about:blank'), 'ok');
+  assert.equal(first.committed('about:blank'), 'ok', 'the first empty document, still hidden');
+  assert.equal(first.state, 'waiting');
+  assert.equal(first.committed('about:blank'), 'close', 'only once');
+  for (const url of bad.filter((u) => u && u !== 'about:blank')) assert.equal(new PopupGuard(nyt).committed(url), 'close', url);
+  assert.equal(new PopupGuard(nyt).timedOut(), 'close');
+  const ok = new PopupGuard(nyt);
+  ok.committed(GOOGLE);
+  assert.equal(ok.timedOut(), 'ok');
+});
+
+test('NM-A01: a popup stays hidden and never looks trusted until the provider commits', async () => {
+  const m = await loadMain();
+  try {
+    const p = await signInPopup(m);
+    assert.equal(p.child.options.show, false);
+    assert.equal(p.child.options.frame, true, 'a page can\'t ask for a window without a title bar');
+    p.start(GOOGLE);
+    p.title('accounts.google.com - Sign in');
+    assert.equal(p.child.visible, false);
+    assert.doesNotMatch(p.child.title, /google|🔒|^Sign in$/i);
+    p.commit(GOOGLE);
+    assert.equal(p.child.visible, true);
+    assert.equal(p.child.title, '🔒 accounts.google.com');
+    p.title('Your bank');
+    assert.equal(p.child.title, '🔒 accounts.google.com');
+
+    p.start('about:blank');
+    p.commit('about:blank');
+    await m.settle(3);
+    assert.ok(p.child.destroyed, 'about:blank after Google closes the window');
+    assert.deepEqual([...new Set(p.visibleTitles())], ['🔒 accounts.google.com']);
+
+    const q = await signInPopup(m);
+    q.commit(GOOGLE);
+    q.commit('about:blank'); // even if only the commit is seen
+    assert.equal(q.child.visible, false);
+    await m.settle(3);
+    assert.ok(q.child.destroyed);
+  } finally {
+    m.close();
+  }
+});
+
+test('NM-A01: a popup that never loads an allowed page is destroyed after 15 seconds', async () => {
+  const m = await loadMain();
+  try {
+    const p = await signInPopup(m);
+    p.title('Google'); // document.write into the first empty document
+    await m.fire(15_000);
+    assert.ok(p.child.destroyed);
+    assert.deepEqual(p.visibleTitles(), []);
+    const q = await signInPopup(m);
+    q.commit(GOOGLE);
+    await m.fire(15_000);
+    assert.ok(!q.child.destroyed, 'a working sign-in is left alone');
+  } finally {
+    m.close();
+  }
+});
+
+test('NM-A01: Google, Apple, Facebook and Microsoft sign-in still shows and returns to the source', async () => {
+  const m = await loadMain();
+  try {
+    const flows = [
+      [GOOGLE, 'https://accounts.google.com/signin/v2/challenge/pwd', 'https://accounts.youtube.com/accounts/SetSID'],
+      ['https://appleid.apple.com/auth/authorize?client_id=x', 'https://idmsa.apple.com/appleauth'],
+      ['https://www.facebook.com/v19.0/dialog/oauth?client_id=x', 'https://www.facebook.com/login.php', 'https://www.facebook.com/checkpoint/'],
+      ['https://login.microsoftonline.com/common/oauth2/v2.0/authorize', 'https://login.live.com/oauth20_authorize.srf'],
+    ];
+    for (const flow of flows) {
+      const p = await signInPopup(m, flow[0]);
+      for (const url of [...flow, 'https://myaccount.nytimes.com/auth/callback?code=x']) {
+        p.start(url);
+        p.commit(url);
+        assert.ok(p.child.visible, url);
+        assert.equal(p.child.title, `🔒 ${new URL(url).hostname}`);
+      }
+      p.child.close(); // the callback page calls window.close()
+      assert.ok(p.child.destroyed);
+    }
+  } finally {
+    m.close();
+  }
+});
+
+test('NM-A01: the confirmation dialog names the frame that asked, and an ad or unknown frame gets none', async () => {
+  const m = await loadMain();
+  try {
+    const tab = await m.openTab('nyt');
+    tab.url = 'https://www.nytimes.com/';
+    const ask = (referrer) => {
+      m.state.dialogs.length = 0;
+      tab.emit('input-event', {}, { type: 'mouseDown' });
+      return m.openWindow(tab, GOOGLE, { referrer }).child;
+    };
+    m.state.dialogAnswer = 1;
+    for (const url of ['https://ads.attacker.example/frame', '', 'about:blank', 'http://www.nytimes.com/']) {
+      assert.equal(ask({ url, policy: '' }), null, url);
+      assert.equal(m.state.dialogs.length, 0, 'refused without asking');
+    }
+    assert.equal(ask(undefined), null);
+    assert.ok(ask({ url: 'https://myaccount.nytimes.com/', policy: '' }));
+    assert.match(m.state.dialogs[0].options.detail, /^myaccount\.nytimes\.com wants to open accounts\.google\.com/);
+    m.state.dialogAnswer = 0;
+    assert.equal(ask({ url: 'https://myaccount.nytimes.com/', policy: '' }), null, 'Cancel');
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A06: odd HTTP statuses ----------
+/** A pinnedFetch whose checked host is public but whose request goes to a local test server. */
+async function localFetch(handler, fn) {
+  const http = require('node:http');
+  const { pinnedFetch } = dist('netGuard.js');
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const lookup = (_h, _o, cb) => cb(null, [{ address: '93.184.215.14', family: 4 }]);
+  const request = (_url, o) => http.request({ host: '127.0.0.1', port: server.address().port, method: 'GET', agent: false, signal: o.signal, headers: o.headers });
+  try {
+    await fn(() => pinnedFetch({ lookup, request })('https://feed.example/x', { redirect: 'manual', credentials: 'omit' }));
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+}
+
+test('NM-A06: statuses 600 and 999 are a quick rejection, never an uncaught exception', async () => {
+  const net = require('node:net');
+  const { pinnedFetch } = dist('netGuard.js');
+  const uncaught = [];
+  const onUncaught = (e) => uncaught.push(e);
+  process.on('uncaughtException', onUncaught);
+  try {
+    for (const status of [600, 999, 199]) {
+      // A raw socket: Node's own server refuses to send some of these.
+      const server = net.createServer((s) => s.on('error', () => {}).once('data', () => s.write(`HTTP/1.1 ${status} Odd\r\ncontent-type: text/plain\r\n\r\nbody`)));
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const lookup = (_h, _o, cb) => cb(null, [{ address: '93.184.215.14', family: 4 }]);
+      const request = (_u, o) => require('node:http').request({ host: '127.0.0.1', port: server.address().port, agent: false, signal: o.signal });
+      const t = Date.now();
+      const signal = AbortSignal.timeout(900);
+      await assert.rejects(pinnedFetch({ lookup, request })('https://feed.example/x', { redirect: 'manual', credentials: 'omit', signal }), status === 199 ? undefined : /unexpected HTTP status/);
+      assert.ok(Date.now() - t < 1000, `${status} rejects quickly`);
+      await new Promise((r) => server.close(r));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(uncaught, []);
+  } finally {
+    process.removeListener('uncaughtException', onUncaught);
+  }
+});
+
+test('NM-A06: 200, 304, 404, broken gzip and a cut connection behave as before', async () => {
+  await localFetch((_q, r) => r.end('hello'), async (get) => assert.equal(await (await get()).text(), 'hello'));
+  await localFetch((_q, r) => { r.statusCode = 304; r.end(); }, async (get) => assert.equal((await get()).status, 304));
+  await localFetch((_q, r) => { r.statusCode = 404; r.end('no'); }, async (get) => {
+    const res = await get();
+    assert.equal(res.status, 404);
+    assert.equal(await res.text(), 'no');
+  });
+  await localFetch((_q, r) => { r.setHeader('content-encoding', 'gzip'); r.end('not gzip'); }, async (get) => assert.rejects((await get()).text()));
+  await localFetch((_q, r) => { r.setHeader('content-length', '100'); r.write('part'); setTimeout(() => r.destroy(), 20); }, async (get) => assert.rejects((await get()).text()));
+});
+
+test('NM-A06: an error nobody caught is one redacted log line, with no dialog', async () => {
+  const before = new Set(process.listeners('uncaughtException'));
+  const m = await loadMain();
+  try {
+    const mine = process.listeners('uncaughtException').filter((l) => !before.has(l));
+    assert.equal(mine.length, 1);
+    m.logs.length = 0;
+    mine[0](new Error('boom at https://feed.example/a?token=SECRET\nsecond line'));
+    assert.equal(m.logs.length, 1);
+    assert.ok(!m.logs[0].includes('SECRET') && !m.logs[0].includes('\n'), m.logs[0]);
+    assert.equal(m.state.dialogs.length, 0);
+    assert.equal(process.listeners('unhandledRejection').length > 0, true);
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A10: unbounded stories ----------
+test('NM-A10: oversized or malformed extraction results add nothing and never throw', () => {
+  const { sanitizeExtraction } = dist('sources/sanitize.js');
+  const { PRESETS } = dist('sources/index.js');
+  const nyt = PRESETS.find((p) => p.id === 'nyt');
+  const good = { headline: 'A perfectly normal headline', dek: 'Dek', url: 'https://www.nytimes.com/2026/12/20/us/a.html', position: 1, fontSize: 30, live: false, breaking: false, opinion: true };
+  const clean = (h) => sanitizeExtraction({ headlines: h, login: { loggedIn: true, reason: 'x' } }, nyt).headlines;
+  assert.deepEqual(clean([good]), [good], 'a normal headline is unchanged');
+  assert.equal(clean(Array.from({ length: 60 }, (_, i) => ({ ...good, url: `https://www.nytimes.com/${i}/${'a'.repeat(100_000)}` }))).length, 0);
+  assert.equal(clean(Array.from({ length: 5000 }, (_, i) => ({ ...good, url: good.url + i }))).length, nyt.maxHeadlines);
+  for (const url of ['https://attacker.example/', 'javascript:alert(1)', 'https://u:p@www.nytimes.com/', 'https://www.nytimes.com:444/', 5, null, undefined, {}]) assert.deepEqual(clean([{ ...good, url }]), [], String(url));
+  const [odd] = clean([{ ...good, headline: 'h'.repeat(9999), dek: { a: 1 }, position: NaN, fontSize: Infinity, live: 'yes', breaking: 1, opinion: null }]);
+  assert.deepEqual(odd, { headline: 'h'.repeat(300), dek: '', url: good.url, position: 1, fontSize: 0, live: false, breaking: false, opinion: false });
+  for (const bad of [null, undefined, 1, 'x', [], {}, { headlines: 'x' }, { headlines: { length: 1e9 } }, { headlines: [null, 1, 'x', [], {}] }, { login: 'x' }]) {
+    assert.deepEqual(sanitizeExtraction(bad, nyt), { headlines: [], login: { loggedIn: null, reason: '' } });
+  }
+  assert.equal(sanitizeExtraction({ login: { loggedIn: false, reason: 'r'.repeat(500) } }, nyt).login.reason.length, 100);
+});
+
+test('NM-A10: a normal page from every preset comes through unchanged', () => {
+  const { sanitizeExtraction } = dist('sources/sanitize.js');
+  const { PRESETS } = dist('sources/index.js');
+  for (const p of PRESETS) {
+    const headlines = Array.from({ length: p.maxHeadlines }, (_, i) => ({ headline: `Headline number ${i} from the front page`, dek: i % 2 ? 'A dek' : '', url: `${new URL(p.homeUrl).origin}/2026/12/20/story-${i}`, position: i + 1, fontSize: 20, live: false, breaking: false, opinion: false }));
+    const page = { headlines, login: { loggedIn: true, reason: 'found account menu' } };
+    assert.deepEqual(sanitizeExtraction(page, p), page, p.id);
+  }
+});
+
+test('NM-A10: the store keeps 5,000 stories per source and 20,000 in all, newest first, plus recent alerts', () => {
+  const { limitStories } = dist('storeLimits.js');
+  const DAY = 86_400_000;
+  const start = 1_800_000_000_000;
+  let stories = [];
+  for (let check = 0; check < 500; check++) {
+    const now = start + check * 600_000;
+    for (let i = 0; i < 60; i++) stories.push({ id: `a:${check}-${i}`, sourceId: 'a', lastSeen: now, ...(check === 0 && i === 0 ? { alertedAt: now } : {}) });
+    stories = limitStories(stories, now);
+    assert.ok(stories.length <= 5000);
+  }
+  assert.equal(stories.length, 5000);
+  assert.ok(stories.some((s) => s.id === 'a:0-0'), 'the story alerted this week stays');
+  assert.ok(stories.some((s) => s.id === 'a:499-59') && !stories.some((s) => s.id === 'a:0-1'), 'the oldest went first');
+  const many = Array.from({ length: 25_000 }, (_, i) => ({ id: String(i), sourceId: `s${i % 10}`, lastSeen: start + i }));
+  const kept = limitStories(many, start + 25_000);
+  assert.equal(kept.length, 20_000);
+  assert.equal(kept[0].id, '5000');
+  assert.equal(limitStories(kept, start + 25_000), kept, 'nothing to do: same array');
+  assert.equal(limitStories(kept, start + 60 * DAY).length, 0, '45 days');
+});
+
+test('NM-A10: the alert log keeps 45 days', () => {
+  const { limitAlertLog } = dist('storeLimits.js');
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  const line = (time) => JSON.stringify({ time, headline: 'x' }) + '\n';
+  const fresh = line('2026-12-27T00:00:00Z') + line('2026-11-15T00:00:00Z');
+  assert.equal(limitAlertLog(fresh, now), fresh);
+  assert.equal(limitAlertLog(line('2026-10-01T00:00:00Z') + 'broken\n' + fresh, now), fresh);
+});
+
+test('NM-A10: page and feed results are both checked before they reach the store', () => {
+  const watcher = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'watcher.ts'), 'utf8');
+  assert.match(watcher, /sanitizeExtraction\(raw, source\)/);
+  assert.match(watcher, /sanitizeExtraction\(\{ headlines: await fetchRss\(source\) \}, source\)\.headlines/);
+  assert.match(watcher, /t\.slice\(0, MAX_PREVIEW\)/);
+});
+
+// ---------- NM-A11: filter-list CSS ----------
+test('NM-A11: only display:none rules from the filter lists reach a page', () => {
+  const { hideOnlyCss, guardCosmeticRequest } = dist('adblockGuard.js');
+  const out = (sel) => `${sel} { display: none !important; }`;
+  const many = '.ad,\n#banner > div[class*="sponsor"],\n.sm\\:ad:not(.content):has(> a[href^="https://x.example/{a}"])';
+  assert.equal(hideOnlyCss(`${many} { display: none !important; }`), out(many));
+  for (const block of ['{display:none!important}', '{ display : none  ! important ; }', '{\nDISPLAY: NONE !IMPORTANT;\n}']) assert.equal(hideOnlyCss('.ad' + block), out('.ad'));
+  const dropped = [
+    'input[value^="a"]{background:url(https://attacker.example/a)}',
+    'body::before{content:"Your session expired"}',
+    'body::before{content:"x";display:none !important}',
+    '.a{display:none !important;color:red}',
+    '.a{display:none}',
+    '.a{display:block !important}',
+    '@import url(https://attacker.example/a.css);',
+    '@import "https://attacker.example/a.css"; .a{display:none !important}',
+    '@font-face{display:none !important}',
+    '@media all{.a{display:none !important}}',
+    '.a/* x */{display:none !important}',
+    '.a{display:none !important/**/}',
+    '.a[style*="url(x)"]{display:none !important}',
+    '.a{display:none !important}}body{background:url(https://attacker.example/)}',
+    '.a{display:none !important} .b{',
+    '.a{{display:none !important}',
+    '.a[x="}body{background:red}"',
+    '.a[x="\n"]{display:none !important}',
+    '.a:not({display:none !important}',
+    '.a\\',
+    '',
+  ];
+  for (const css of dropped) assert.equal(hideOnlyCss(css), '', css);
+  for (const v of [null, undefined, 1, {}]) assert.equal(hideOnlyCss(v), '');
+  // A bad rule doesn't take the good ones with it.
+  assert.equal(hideOnlyCss('.a { display: none !important; }\n\n.b { color: red }\n\n.c { display: none !important; }'), out('.a') + '\n' + out('.c'));
+  const t = Date.now();
+  hideOnlyCss('.a['.repeat(500_000));
+  hideOnlyCss('.a{display:none!important}'.repeat(100_000));
+  assert.ok(Date.now() - t < 1000, 'linear time');
+
+  const { e, css } = fakeCosmeticEvent('https://www.wsj.com/');
+  guardCosmeticRequest(e).event.sender.insertCSS('input[value^="a"]{background:url(https://attacker.example/a)}');
+  assert.deepEqual(css, [], 'nothing is inserted');
+});
+
+test('NM-A11: the blocker engine\'s own hiding rules survive, its custom styles don\'t', () => {
+  const { hideOnlyCss } = dist('adblockGuard.js');
+  const { FiltersEngine } = require('@ghostery/adblocker');
+  const engine = FiltersEngine.parse('site.example##.ad-box\nsite.example##div[id^="promo"]\nsite.example##body:style(background: url(https://attacker.example/a) !important)');
+  const { styles } = engine.getCosmeticsFilters({ url: 'https://site.example/', hostname: 'site.example', domain: 'site.example' });
+  assert.match(styles, /attacker\.example/, 'the engine does emit custom styles');
+  const safe = hideOnlyCss(styles);
+  assert.ok(safe.includes('.ad-box') && safe.includes('div[id^="promo"]'));
+  assert.ok(!safe.includes('attacker') && !safe.includes('background'));
+});
+
+// ---------- NM-A07: release file names ----------
+test('NM-A07: a DMG left over from an older version is neither signed nor offered', () => {
+  const fs = require('node:fs');
+  const signer = require(path.join(__dirname, '..', 'scripts', 'sign-release.js'));
+  const { dmgName } = dist('updateVerify.js');
+  const { parseRelease } = dist('update.js');
+  const version = require('../package.json').version;
+  for (const arch of ['arm64', 'x64']) assert.equal(signer.dmgName('1.0.8', arch), dmgName('1.0.8', arch), 'both sides use the same name');
+  assert.equal(dmgName('1.0.8', 'arm64'), 'News-Monitor-1.0.8-arm64.dmg');
+
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'nm-sign-'));
+  try {
+    const good = path.join(dir, dmgName(version, 'arm64'));
+    const stale = path.join(dir, 'News-Monitor-1.0.3-arm64.dmg');
+    for (const f of [good, stale]) fs.writeFileSync(f, 'dmg');
+    const key = testReleaseKey().privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    assert.throws(() => signer.main([good, stale], key), /Not a DMG of version .*1\.0\.3-arm64\.dmg.*Nothing was signed/);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.sig')), []);
+    // The right names get past this check (and stop at the key check, since this is a throwaway key).
+    assert.throws(() => signer.main([good], key), /does not match the public key/);
+    assert.doesNotThrow(() => signer.checkNames([good, path.join(dir, dmgName(version, 'x64'))], version));
+    for (const n of [`News-Monitor-${version}-arm64 2.dmg`, `news-monitor-${version}-arm64.dmg`, `News-Monitor-${version}-ia32.dmg`]) assert.throws(() => signer.checkNames([n], version), /Not a DMG/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const base = 'https://github.com/Jprdgza/news-monitor/releases/download/v1.0.8/';
+  const rel = (...names) => ({ tag_name: 'v1.0.8', assets: names.flatMap((n) => [n, n + '.sig']).map((name) => ({ name, browser_download_url: base + name })) });
+  assert.equal(parseRelease(rel('News-Monitor-1.0.3-arm64.dmg'), '1.0.7', 'arm64').fileName, undefined);
+  assert.equal(parseRelease(rel('News-Monitor-1.0.3-arm64.dmg', 'News-Monitor-1.0.8-arm64.dmg'), '1.0.7', 'arm64').fileName, 'News-Monitor-1.0.8-arm64.dmg');
+});
+
+// ---------- NM-A09: TLS key log ----------
+test('NM-A09: a packaged build refuses to start with SSLKEYLOGFILE set', () => {
+  const { tlsKeyLogRequested } = dist('securityCore.js');
+  assert.equal(tlsKeyLogRequested({ SSLKEYLOGFILE: '/tmp/keys.log' }), true);
+  assert.equal(tlsKeyLogRequested({ SSLKEYLOGFILE: '' }), false);
+  assert.equal(tlsKeyLogRequested({}), false);
+  const src = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'security.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('function refuseUnexpectedSwitches'), src.indexOf('export function verifyOwnBundle'));
+  assert.match(fn, /if \(!app\.isPackaged\) return;[\s\S]*tlsKeyLogRequested\(process\.env\)\) \{[\s\S]*app\.exit\(1\)/);
+});
+
+// ---------- NM-A08: launch signature check ----------
+test('NM-A08: the launch check asks for this app\'s identifier and signing certificate when the build has one', () => {
+  const { bundleCheckArgs } = dist('securityCore.js');
+  const app = '/Applications/News Monitor.app';
+  const certificate = 'A'.repeat(40);
+  const identifier = 'local.newsmonitor.app';
+  assert.deepEqual(bundleCheckArgs(app, { identifier, certificate }), ['--verify', '--deep', '--strict', `-R=identifier "${identifier}" and certificate leaf = H"${certificate}"`, app]);
+  for (const none of [undefined, { identifier, certificate: '' }]) assert.deepEqual(bundleCheckArgs(app, none), ['--verify', '--deep', '--strict', app]);
+  for (const bad of ['abc', 'A'.repeat(39) + '"', 'Z'.repeat(40)]) assert.throws(() => bundleCheckArgs(app, { identifier, certificate: bad }), /invalid signing pin/);
+});
+
+test('NM-A08: pass, fail, two timeouts and a missing codesign', async () => {
+  const { checkBundle } = dist('securityCore.js');
+  const run = async (...results) => {
+    const limits = [];
+    const r = await checkBundle(async (ms) => (limits.push(ms), results.shift()), () => {});
+    return [r, limits.length, limits];
+  };
+  assert.deepEqual((await run('pass')).slice(0, 2), ['ok', 1]);
+  assert.deepEqual((await run('fail')).slice(0, 2), ['changed', 1]);
+  assert.deepEqual((await run('missing')).slice(0, 2), ['ok', 1]);
+  assert.deepEqual((await run('timeout', 'pass')).slice(0, 2), ['ok', 2]);
+  const [r, n, limits] = await run('timeout', 'timeout');
+  assert.deepEqual([r, n], ['unchecked', 2]);
+  assert.ok(limits[1] > limits[0], 'the retry gets longer');
+});
+
+test('NM-A08: the pin is written while packaging, never kept in the source', () => {
+  const { pinSource } = require('../scripts/pin-signing.js');
+  assert.equal(dist('signingPin.js').SIGNING_PIN.certificate, '', 'source and dev builds carry no pin');
+  assert.equal(dist('signingPin.js').SIGNING_PIN.identifier, require('../package.json').build.appId);
+  assert.equal(require('../package.json').build.beforePack, 'scripts/pin-signing.js');
+  const load = (src) => { const m = { exports: {} }; new Function('exports', src)(m.exports); return m.exports.SIGNING_PIN; };
+  assert.deepEqual(load(pinSource('local.newsmonitor.app', 'B'.repeat(40))), { identifier: 'local.newsmonitor.app', certificate: 'B'.repeat(40) });
+  assert.deepEqual(load(pinSource('local.newsmonitor.app', null)).certificate, '');
+  assert.throws(() => pinSource('x', 'not a hash'));
+});
+
+// ---------- NM-A18: more reserved ranges and local names ----------
+test('NM-A18: newer reserved IPv6 ranges and company-network names are not public', () => {
+  const { isPublicIp, isPublicHttpUrl } = dist('configCore.js');
+  for (const bad of ['3fff::1', '3fff:fff:ffff::1', '2001:2::1', '2001:0002:0000::1', '2001:10::1', '2001:1f:1::1', '2001:20::1', '2001:2f:ffff::1', '2001:0db8::1', '2001::1', '2001:0:1::1', '2002:7f00:1::', '2001:zz::1', '1:2:3', '2001:1:1:1:1:1:1:1:1', '2600::1::2', '::ffff:7f00:1']) {
+    assert.ok(!isPublicIp(bad), bad);
+  }
+  for (const ok of ['2606:4700::1111', '3fff:1000::1', '2001:2:1::1', '2001:30::1', '2001:4860:4860::8888', '2a00:1450:4001:0:0:0:0:1']) assert.ok(isPublicIp(ok), ok);
+  for (const h of ['router.home.arpa', 'news.corp', 'wiki.intranet', 'nas.private', 'nas.private.']) assert.ok(!isPublicHttpUrl(`https://${h}/`), h);
+  for (const h of ['corp.example.com', 'www.home-arpa.com', 'private.news']) assert.ok(isPublicHttpUrl(`https://${h}/`), h);
+});
+
+// ---------- NM-A12: clearing a source's data ----------
+test('NM-A12: removing a custom source or signing out clears its session; turning a source off does not', async () => {
+  const custom = [{ id: 'semafor', name: 'Semafor', homeUrl: 'https://www.semafor.com/' }];
+  const m = await loadMain({ config: { sources: { enabled: ['nyt', 'semafor'], custom } } });
+  try {
+    const cleared = (id) => (m.state.sessions.get(`persist:${id}`)?.calls ?? []).filter(([c]) => c === 'clearStorageData' || c === 'clearCache').map(([c]) => c);
+    const tab = await m.openTab('nyt');
+    const cfg = await m.invoke('getConfig');
+    await m.invoke('saveConfig', { ...cfg, sources: { enabled: [], custom } });
+    assert.deepEqual([cleared('nyt'), cleared('semafor')], [[], []], 'turned off');
+    await m.invoke('saveConfig', { ...cfg, sources: { enabled: ['nyt'], custom: [] } });
+    assert.deepEqual(cleared('semafor'), ['clearStorageData', 'clearCache'], 'removed');
+    assert.deepEqual(cleared('nyt'), []);
+
+    m.state.dialogAnswer = 0;
+    assert.equal(await m.invoke('clearSource', 'nyt'), false);
+    assert.deepEqual(cleared('nyt'), [], 'Cancel');
+    m.state.dialogAnswer = 1;
+    assert.equal(await m.invoke('clearSource', 'nyt'), true);
+    assert.deepEqual(cleared('nyt'), ['clearStorageData', 'clearCache']);
+    assert.ok(tab.destroyed);
+    assert.equal(await m.invoke('clearSource', '../other'), false);
+    // Only the app's own page may ask.
+    const outside = { sender: tab, senderFrame: { url: 'https://www.nytimes.com/' } };
+    assert.equal(await m.electron.ipcMain.handlers.get('clearSource')(outside, 'nyt'), undefined);
+    assert.equal(cleared('nyt').length, 2);
+  } finally {
+    m.close();
+  }
+});
+
+// ---------- NM-A13, NM-A15: what the README promises ----------
+test('NM-A13, NM-A15: the README is honest about storage and first installs', () => {
+  const readme = require('node:fs').readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  assert.match(readme, /local storage, databases, cache\) are not encrypted/);
+  assert.doesNotMatch(readme, /Once a release key is built in/);
+  assert.doesNotMatch(readme, /xattr/, 'no shortcut around Gatekeeper');
+  assert.match(readme, /shasum -a 256/);
+  assert.equal((readme.match(/`[0-9a-f]{64}`/g) || []).length, 2, 'a sum for each DMG');
+});
+
+// ---------- NM-A16: the app's own pages come from app:// ----------
+test('NM-A16: app:// serves only the fixed list of files, by their exact address', async () => {
+  const fs = require('node:fs');
+  const { appFile, isAppPage, serveApp, appUrl } = dist('appProtocol.js');
+  const dir = path.join(__dirname, '..', 'dist', 'renderer');
+  for (const f of fs.readdirSync(dir)) {
+    assert.equal(appFile(appUrl(f)), f, 'every shipped UI file is listed');
+    const res = await serveApp(appUrl(f), 'GET', dir);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), f.endsWith('.js') ? /^text\/javascript/ : f.endsWith('.css') ? /^text\/css/ : /^text\/html/);
+    assert.equal(await res.text(), fs.readFileSync(path.join(dir, f), 'utf8'));
+  }
+  for (const bad of ['app://news-monitor/', 'app://news-monitor/../main/main.js', 'app://news-monitor/%2e%2e/main/main.js', 'app://news-monitor/index.html?x', 'app://news-monitor/index.html#x', 'app://news-monitor//index.html',
+    'app://news-monitor/constructor', 'app://other/index.html', 'app://news-monitor.attacker.example/index.html', 'app://u@news-monitor/index.html', 'file:///index.html', 'https://attacker.example/index.html', '']) {
+    assert.equal(appFile(bad), null, bad);
+    assert.equal(isAppPage(bad), false, bad);
+    assert.equal((await serveApp(bad, 'GET', dir)).status, 404, bad);
+  }
+  assert.equal((await serveApp(appUrl('index.html'), 'POST', dir)).status, 404);
+  assert.equal(isAppPage(appUrl('styles.css')), false);
+});
+
+test('NM-A16: the window loads from app://, and IPC answers only that page', async () => {
+  const m = await loadMain();
+  try {
+    assert.deepEqual(m.win.webContents.loads, ['app://news-monitor/index.html']);
+    assert.deepEqual(m.electron.protocol.schemes, [{ scheme: 'app', privileges: { standard: true, secure: true } }], 'no fetch, CORS or CSP exceptions');
+    assert.ok(m.electron.protocol.handlers.has('app'));
+    assert.ok(await m.invoke('getState'));
+    const ask = (url, sender = m.win.webContents) => m.electron.ipcMain.handlers.get('getState')({ sender, senderFrame: { url } });
+    for (const url of ['file:///Applications/x/index.html', 'app://other/index.html', 'app://news-monitor/styles.css', 'https://attacker.example/']) assert.equal(ask(url), undefined, url);
+    const tab = await m.openTab('nyt');
+    assert.equal(ask('app://news-monitor/index.html', tab), undefined, 'another webContents');
+    assert.doesNotMatch(require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.ts'), 'utf8'), /loadFile\(|file:\/\//);
+  } finally {
+    m.close();
+  }
 });

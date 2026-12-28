@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { log } from './log';
 import { UPDATE_PUBLIC_KEY } from './updateKey';
-import { SIGNATURE_SUFFIX, verifyUpdateFile } from './updateVerify';
+import { dmgName, SIGNATURE_SUFFIX, verifyUpdateFile } from './updateVerify';
 
 const REPO = 'Jprdgza/news-monitor';
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
@@ -56,7 +56,7 @@ export function parseRelease(json: unknown, current: string, arch: string): Avai
   const version = r.tag_name.replace(/^v/i, '');
   if (!/^\d+(\.\d+){0,3}$/.test(version) || compareVersions(version, current) <= 0) return null;
   const pageUrl = typeof r.html_url === 'string' && r.html_url.startsWith(`https://github.com/${REPO}/`) ? r.html_url : RELEASES_PAGE;
-  const want = arch === 'arm64' ? '-arm64.dmg' : '-x64.dmg';
+  const want = dmgName(version, arch); // exactly this release's own file, never a stale one (NM-A07)
   const assets = Array.isArray(r.assets) ? r.assets : [];
   const ours = (a: any, name: (n: string) => boolean) =>
     typeof a?.name === 'string' &&
@@ -64,7 +64,7 @@ export function parseRelease(json: unknown, current: string, arch: string): Avai
     name(a.name) &&
     typeof a.browser_download_url === 'string' &&
     a.browser_download_url === `https://github.com/${REPO}/releases/download/${encodeURIComponent(r.tag_name as string)}/${a.name}`;
-  const dmg = assets.find((a: any) => ours(a, (n) => n.endsWith(want))) as { name: string; browser_download_url: string } | undefined;
+  const dmg = assets.find((a: any) => ours(a, (n) => n === want)) as { name: string; browser_download_url: string } | undefined;
   if (!dmg) return { version, downloadUrl: pageUrl, pageUrl };
   const sig = assets.find((a: any) => ours(a, (n) => n === dmg.name + SIGNATURE_SUFFIX)) as { browser_download_url: string } | undefined;
   return { version, downloadUrl: dmg.browser_download_url, pageUrl, fileName: dmg.name, ...(sig ? { signatureUrl: sig.browser_download_url } : {}) };
